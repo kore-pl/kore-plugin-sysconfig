@@ -1,0 +1,5 @@
+{
+  "id": "sysconfig",
+  "name": "系统设置插件",
+  "description": "面板基础能力补位：主机名 / 时区 / Swap / hosts / 内核参数 / 磁盘挂载的集中管理"
+}

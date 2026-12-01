@@ -1,0 +1,64 @@
+{
+  "id": "sysconfig",
+  "name": "系统设置插件",
+  "description": "面板基础能力补位：主机名 / 时区 / Swap / hosts / 内核参数 / 磁盘挂载的集中管理。只读面（系统概览、主机身份、时区与 NTP、Swap 用量、hosts 条目、内核参数、挂载清单）全部真实可用；写面依赖宿主协议层的受控通道，缺失时按 ADR-0023 / ADR-0018 如实返回 E_UNSUPPORTED 并给出补齐路径，不伪成功",
+  "version": "0.1.0",
+  "protocol": "kore.plugin.v1",
+  "lifecycle": "lazy",
+  "depth_level": "basic",
+  "entry": "bin/sysconfig",
+  "capabilities": [
+    "system:read",
+    "system:admin"
+  ],
+  "method_capabilities": {
+    "sysconfig.overview": "system:read",
+    "sysconfig.hostname.get": "system:read",
+    "sysconfig.timezone.get": "system:read",
+    "sysconfig.swap.get": "system:read",
+    "sysconfig.hosts.get": "system:read",
+    "sysconfig.sysctl.get": "system:read",
+    "sysconfig.disk.list": "system:read",
+    "sysconfig.capabilities": "system:read",
+    "sysconfig.hostname.set": "system:admin",
+    "sysconfig.timezone.set": "system:admin",
+    "sysconfig.swap.set": "system:admin",
+    "sysconfig.hosts.set": "system:admin",
+    "sysconfig.sysctl.set": "system:admin",
+    "sysconfig.sysctl.persist": "system:admin",
+    "sysconfig.disk.mount": "system:admin",
+    "sysconfig.disk.umount": "system:admin"
+  },
+  "triggers": [],
+  "requires_kore": ">=0.1.0 <0.2.0",
+  "resources": {
+    "memory_mb": 6,
+    "cpu_quota": "10%",
+    "pids_max": 16
+  },
+  "depends_on": [],
+  "conflicts": [],
+  "scenario_tags": [
+    "ops"
+  ],
+  "size_bytes": 1469751,
+  "requires_root": false,
+  "root_actions": [],
+  "presets": [
+    {
+      "id": "hostname",
+      "label": "改主机名",
+      "method": "sysconfig.hostname.set"
+    },
+    {
+      "id": "timezone",
+      "label": "改时区",
+      "method": "sysconfig.timezone.set"
+    },
+    {
+      "id": "swap",
+      "label": "管理 Swap",
+      "method": "sysconfig.swap.set"
+    }
+  ]
+}

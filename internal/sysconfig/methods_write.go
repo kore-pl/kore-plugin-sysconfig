@@ -1,0 +1,384 @@
+package sysconfig
+
+import (
+	"encoding/json"
+	"net"
+	"strings"
+
+	"github.com/pengtang1024/kore/pkg/pluginapi"
+)
+
+// 本文件是**写方法**的实现。
+//
+// 每个写方法的处理顺序固定为三步，顺序不可调换：
+//  1. **参数校验**（E_INVALID）：所有输入在这一步定形，非法即拒，给出可读原因；
+//  2. **写通道闸门**（E_UNSUPPORTED）：宿主协议层没有受控通道时如实拒绝，不伪成功；
+//  3. **执行**（当前不可达）：通道就绪后在此调用内核 root-action / file_write。
+//
+// 先校验后拒的理由：参数错误应当归 E_INVALID（用户改参数就能修），
+// 而通道缺失归 E_UNSUPPORTED（升级内核才能修）——两者混在一起会让用户
+// 对着一个改不动的错误反复重试。
+//
+// **当前所有写方法都止步于第 2 步**（gate.go 已用 SDK 实测证明宿主的命令形状表
+// 与 file_write 类别表都不含本插件需要的条目）。第 3 步的执行代码一律不写占位
+// 空实现——没有实现就不留"看起来会执行"的代码路径（AGENTS 第 7 条）。
+
+// paramString 从 params 里取一个字符串字段；缺失返回空串。
+func paramString(params map[string]json.RawMessage, key string) (string, *pluginapi.Error) {
+	raw, ok := params[key]
+	if !ok || len(raw) == 0 || string(raw) == "null" {
+		return "", nil
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", invalid("请把该字段写成字符串形式，例如 \"web-01\"（字段名：" + key + "）")
+	}
+	return value, nil
+}
+
+// paramBool 从 params 里取一个布尔字段；缺失返回 false。
+func paramBool(params map[string]json.RawMessage, key string) (bool, *pluginapi.Error) {
+	raw, ok := params[key]
+	if !ok || len(raw) == 0 || string(raw) == "null" {
+		return false, nil
+	}
+	var value bool
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return false, invalid("请把该字段写成布尔值 true 或 false（字段名：" + key + "）")
+	}
+	return value, nil
+}
+
+// decodeObject 把 params 反序列化为键值对（只做一层，值保持原始 JSON）。
+func decodeObject(raw json.RawMessage) (map[string]json.RawMessage, *pluginapi.Error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return map[string]json.RawMessage{}, nil
+	}
+	if raw[0] != '{' {
+		return nil, invalid("请求参数必须是 JSON 对象，请检查调用格式")
+	}
+	fields := map[string]json.RawMessage{}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, invalid("请求参数解析失败，请检查 JSON 格式: " + err.Error())
+	}
+	return fields, nil
+}
+
+// callHostnameSet 处理 hostname.set。
+func (r *Runtime) callHostnameSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
+	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
+	if emptyParams(params) {
+		if perr := writeBlocked("sysconfig.hostname.set"); perr != nil {
+			return nil, perr
+		}
+	}
+	fields, perr := decodeObject(params)
+	if perr != nil {
+		return nil, perr
+	}
+	hostname, perr := paramString(fields, "hostname")
+	if perr != nil {
+		return nil, perr
+	}
+	if reason := validateStaticHostname(hostname); reason != "" {
+		return nil, invalid(reason)
+	}
+	// 第 2 步：通道闸门（当前必拦）。
+	if perr := writeBlocked("sysconfig.hostname.set"); perr != nil {
+		return nil, perr
+	}
+	// 第 3 步不可达：通道就绪后在此调用 root-action hostnamectl set-hostname。
+	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+}
+
+// callTimezoneSet 处理 timezone.set。
+func (r *Runtime) callTimezoneSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
+	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
+	if emptyParams(params) {
+		if perr := writeBlocked("sysconfig.timezone.set"); perr != nil {
+			return nil, perr
+		}
+	}
+	fields, perr := decodeObject(params)
+	if perr != nil {
+		return nil, perr
+	}
+	zone, perr := paramString(fields, "timezone")
+	if perr != nil {
+		return nil, perr
+	}
+	if reason := validateTimezone(zone); reason != "" {
+		return nil, invalid(reason)
+	}
+	if perr := writeBlocked("sysconfig.timezone.set"); perr != nil {
+		return nil, perr
+	}
+	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+}
+
+// callSwapSet 处理 swap.set（动作：create / enable / disable / remove）。
+func (r *Runtime) callSwapSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
+	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
+	if emptyParams(params) {
+		if perr := writeBlocked("sysconfig.swap.set"); perr != nil {
+			return nil, perr
+		}
+	}
+	fields, perr := decodeObject(params)
+	if perr != nil {
+		return nil, perr
+	}
+	action, perr := paramString(fields, "action")
+	if perr != nil {
+		return nil, perr
+	}
+	switch action {
+	case "create":
+		sizeMB, perr := paramInt64(fields, "size_mb")
+		if perr != nil {
+			return nil, perr
+		}
+		if reason := validateSwapSize(sizeMB); reason != "" {
+			return nil, invalid(reason)
+		}
+		path, perr := paramString(fields, "path")
+		if perr != nil {
+			return nil, perr
+		}
+		if path != "" {
+			if reason := validateSwapPath(path, r.dataRoot()); reason != "" {
+				return nil, invalid(reason)
+			}
+		}
+		persist, perr := paramBool(fields, "persist")
+		if perr != nil {
+			return nil, perr
+		}
+		_ = persist // 通道就绪后决定是否追加 fstab（受控写 + 账本）
+	case "enable", "disable", "remove":
+		path, perr := paramString(fields, "path")
+		if perr != nil {
+			return nil, perr
+		}
+		if reason := validateSwapPath(path, r.dataRoot()); reason != "" {
+			return nil, invalid(reason)
+		}
+	case "":
+		return nil, invalid("缺少 action 字段，请指定 create / enable / disable / remove 之一")
+	default:
+		return nil, invalid("请改用合法动作：实际值 " + action + " 不被接受，请用 create / enable / disable / remove 之一")
+	}
+	if perr := writeBlocked("sysconfig.swap.set"); perr != nil {
+		return nil, perr
+	}
+	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+}
+
+// callHostsSet 处理 hosts.set（整体替换受控块内容）。
+func (r *Runtime) callHostsSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
+	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
+	if emptyParams(params) {
+		if perr := writeBlocked("sysconfig.hosts.set"); perr != nil {
+			return nil, perr
+		}
+	}
+	fields, perr := decodeObject(params)
+	if perr != nil {
+		return nil, perr
+	}
+	entriesRaw, ok := fields["entries"]
+	if !ok || len(entriesRaw) == 0 || string(entriesRaw) == "null" {
+		return nil, invalid("缺少 entries 字段，请提供要写入的条目列表（每项含 ip 与 hostnames）")
+	}
+	var entries []struct {
+		IP        string   `json:"ip"`
+		Hostnames []string `json:"hostnames"`
+		Comment   string   `json:"comment"`
+	}
+	if err := json.Unmarshal(entriesRaw, &entries); err != nil {
+		return nil, invalid("entries 需为条目数组，请按 [{ip,hostnames}] 格式提供: " + err.Error())
+	}
+	if len(entries) > 512 {
+		return nil, invalid("请分批提交：单次最多写入 512 条条目，当前提交 " + itoa(len(entries)) + " 条")
+	}
+	for index, entry := range entries {
+		position := "第 " + itoa(index+1) + " 条："
+		if net.ParseIP(strings.TrimSpace(entry.IP)) == nil {
+			return nil, invalid(position + "IP 地址不合法（" + entry.IP + "）")
+		}
+		if len(entry.Hostnames) == 0 {
+			return nil, invalid(position + "至少需要一个主机名")
+		}
+		if len(entry.Hostnames) > 32 {
+			return nil, invalid(position + "单条最多绑定 32 个主机名")
+		}
+		for _, hostname := range entry.Hostnames {
+			if reason := validateHostname(hostname); reason != "" {
+				return nil, invalid(position + reason)
+			}
+		}
+		if len(entry.Comment) > 256 {
+			return nil, invalid(position + "注释不能超过 256 个字符")
+		}
+	}
+	if perr := writeBlocked("sysconfig.hosts.set"); perr != nil {
+		return nil, perr
+	}
+	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+}
+
+// callSysctlSet 处理 sysctl.set（单参数，白名单内）。
+func (r *Runtime) callSysctlSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
+	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
+	if emptyParams(params) {
+		if perr := writeBlocked("sysconfig.sysctl.set"); perr != nil {
+			return nil, perr
+		}
+	}
+	fields, perr := decodeObject(params)
+	if perr != nil {
+		return nil, perr
+	}
+	key, perr := paramString(fields, "key")
+	if perr != nil {
+		return nil, perr
+	}
+	value, perr := paramString(fields, "value")
+	if perr != nil {
+		return nil, perr
+	}
+	if reason := validateSysctlValue(key, value); reason != "" {
+		return nil, invalid(reason)
+	}
+	if perr := writeBlocked("sysconfig.sysctl.set"); perr != nil {
+		return nil, perr
+	}
+	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+}
+
+// callSysctlPersist 处理 sysctl.persist（把白名单参数写入 /etc/sysctl.d/ 受控文件）。
+func (r *Runtime) callSysctlPersist(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
+	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
+	if emptyParams(params) {
+		if perr := writeBlocked("sysconfig.sysctl.persist"); perr != nil {
+			return nil, perr
+		}
+	}
+	fields, perr := decodeObject(params)
+	if perr != nil {
+		return nil, perr
+	}
+	itemsRaw, ok := fields["items"]
+	if !ok || len(itemsRaw) == 0 || string(itemsRaw) == "null" {
+		return nil, invalid("缺少 items 字段，请提供要持久化的参数列表（每项含 key 与 value）")
+	}
+	var items []struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(itemsRaw, &items); err != nil {
+		return nil, invalid("items 需为 {key,value} 数组，请按该格式提供: " + err.Error())
+	}
+	if len(items) == 0 {
+		return nil, invalid("items 不能为空，请至少提供一个可持久化的参数")
+	}
+	if len(items) > 64 {
+		return nil, invalid("请分批提交：单次最多持久化 64 个参数，当前提交 " + itoa(len(items)) + " 个")
+	}
+	seen := make(map[string]struct{}, len(items))
+	for index, item := range items {
+		position := "第 " + itoa(index+1) + " 项："
+		if reason := validateSysctlValue(item.Key, item.Value); reason != "" {
+			return nil, invalid(position + reason)
+		}
+		if _, dup := seen[item.Key]; dup {
+			return nil, invalid(position + "参数 " + item.Key + " 重复")
+		}
+		seen[item.Key] = struct{}{}
+	}
+	if perr := writeBlocked("sysconfig.sysctl.persist"); perr != nil {
+		return nil, perr
+	}
+	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+}
+
+// callDiskMount 处理 disk.mount。
+func (r *Runtime) callDiskMount(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
+	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
+	if emptyParams(params) {
+		if perr := writeBlocked("sysconfig.disk.mount"); perr != nil {
+			return nil, perr
+		}
+	}
+	fields, perr := decodeObject(params)
+	if perr != nil {
+		return nil, perr
+	}
+	device, perr := paramString(fields, "device")
+	if perr != nil {
+		return nil, perr
+	}
+	mountPoint, perr := paramString(fields, "mount_point")
+	if perr != nil {
+		return nil, perr
+	}
+	if reason := validateDevicePath(device); reason != "" {
+		return nil, invalid(reason)
+	}
+	if reason := validateMountPoint(mountPoint); reason != "" {
+		return nil, invalid(reason)
+	}
+	if perr := writeBlocked("sysconfig.disk.mount"); perr != nil {
+		return nil, perr
+	}
+	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+}
+
+// callDiskUmount 处理 disk.umount。
+func (r *Runtime) callDiskUmount(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
+	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
+	if emptyParams(params) {
+		if perr := writeBlocked("sysconfig.disk.umount"); perr != nil {
+			return nil, perr
+		}
+	}
+	fields, perr := decodeObject(params)
+	if perr != nil {
+		return nil, perr
+	}
+	mountPoint, perr := paramString(fields, "mount_point")
+	if perr != nil {
+		return nil, perr
+	}
+	// 顺序有意为之，三层从「用户正在做什么」到「路径形状」逐层收紧：
+	//   1. 空值 → 直说缺字段（否则空串会被当成 "/" 报成「不能卸载根」，误导）；
+	//   2. 关键挂载点 → 用**卸载语境**的文案（validateMountPoint 里那句是挂载文案，
+	//      对 umount("/") 会答非所问）；
+	//   3. 通用路径形状（绝对路径 / 无 .. / 无控制字符）。
+	if mountPoint == "" {
+		return nil, invalid("挂载点不能为空，请先从挂载列表中选择要卸载的挂载点")
+	}
+	if reason := validateNotCriticalMount(mountPoint); reason != "" {
+		return nil, invalid(reason)
+	}
+	if reason := validateMountPoint(mountPoint); reason != "" {
+		return nil, invalid(reason)
+	}
+	if perr := writeBlocked("sysconfig.disk.umount"); perr != nil {
+		return nil, perr
+	}
+	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+}
+
+// emptyParams 报告 params 是否为「完全空」（null / 缺省 / 空对象）。
+//
+// 零参数是小白点按钮的典型场景：此时应先判写通道（E_UNSUPPORTED），
+// 而不是抛参数错误（E_INVALID）让用户去猜一个填不对的表单（G-33 A1）。
+// 有参数（哪怕非法）仍走正常「先校验参数、再判通道」的顺序，保证注入面被拦。
+func emptyParams(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed == "null" || trimmed == "{}"
+}

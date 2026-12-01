@@ -1,0 +1,5 @@
+{
+  "id": "sysconfig",
+  "name": "System Settings",
+  "description": "Hostname / timezone / swap / hosts / kernel parameters / disk mounts in one place"
+}
