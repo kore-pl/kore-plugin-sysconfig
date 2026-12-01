@@ -1,6 +1,6 @@
 # 系统设置插件（sysconfig）详细说明
 
-> 版本 0.1.0 · 深度等级 **basic** · `lifecycle: lazy` · `protocol: kore.plugin.v1`
+> 版本 0.1.1 · 深度等级 **basic** · `lifecycle: lazy` · `protocol: kore.plugin.v1`
 
 ## 1. 这个插件解决什么问题
 
@@ -43,28 +43,41 @@ hosts 有没有配对、内核参数调没调、盘挂在哪。这类配置此�
 由内核按**受控命令形状**（`ADR-0022` 的 `RootCommandPolicies`）代理执行；
 写宿主文件只能经**受控文件类别**（`ADR-0028` 的 `FileWritePrefixClasses`）。
 
-两张表都在 `pkg/pluginapi/`，插件无法扩充。本插件需要的 `hostnamectl` / `timedatectl` /
-`sysctl` / `mount` / `umount` / `swapon` 形状，与 `/etc/hosts`、`/etc/sysctl.d/`、`/etc/fstab`
-的文件类别，**当前都不在表内**（用 `pluginapi.ValidateRootAction` 实测得出，不是读文档猜的）。
+两张表都在 `pkg/pluginapi/`，插件无法扩充。[ADR-0073](./DECISIONS/0073-host-admin-root-surface.md)
+在内核**工作树**里新增了 `hostnamectl` / `timedatectl` / `sysctl` / `mount` / `umount` /
+`swapon` / `swapoff` 七个形状与 `sysctl.conf.d` 类别，但存在两条硬事实（实测，不是读文档猜的）：
 
-于是两条路都堵死：
-- 直接写 `/etc/hosts` → 插件是 `kore-sysconfig` 低权用户，DAC 拒绝；
-- 声明 `root_actions` 让内核代跑 → 形状不在白名单，内核安装期校验直接拒绝，**插件根本装不上**。
+1. **SDK 未发布**：本插件 `go.mod` 钉 `pluginapi v0.4.0`，该版本不含上述任何命令/类别；
+   ADR-0073 的提交未打 tag、未 push（`pkg/pluginapi` 最新 tag 仍是 `v0.4.0`）。
+2. **形状无受控 Tail**：ADR-0073 的 7 个形状全部 `Tail=0`（`rootpolicy-ext2` §2 已锁定），
+   即声明 `argv` 后禁止任何追加参数；而内核执行路径是 `append(声明 argv, 请求 args...)`
+   后再过 `ValidateRootAppendedArgv`。主机名 / 时区 / 挂载点这些**用户值只能放在请求 args**，
+   于是只有「写死进 info.json 的 argv（伪实现）」或「执行期被内核拒绝」两条路。
 
-所以本插件选择：**不声明、不假装、写方法返回 `E_UNSUPPORTED` + 补齐路径**。
+因此本插件选择：**不声明、不假装、写方法返回 `E_UNSUPPORTED` + 精确补齐路径**。
 `sysconfig.capabilities` 会逐条列出缺什么、由谁在哪个文件补、补完怎么生效。
+
+### 2.4 hosts / fstab 为什么不落（类名口径）
+
+本插件 0.1.0 曾用 `hosts.file` / `swap.fstab.d` 两个类别名，它们是**虚构的**（内核从未收录）。
+`/etc/hosts` 与 `/etc/fstab` 是固定单文件，而现有 `file_write` 模型只做「目录 + 强制后缀 +
+整文件替换」；唯一能填的 `Dir` 是 `/etc/`，那等于把**任意 `/etc/*.conf`** 纳入全局写白名单
+（ADR-0073 §3.4 明确否决）。0.1.1 起删除这两个类名，统一披露为「待内核扩
+`internal/core/filewrite` 文件模型（单文件语义 + 受控块合并 + 块级回滚），并另出 ADR」。
 
 ## 3. 补齐路径（给内核 owner）
 
 按规定，扩充写面必须走 ADR。三条互不替代的工作：
 
-1. **命令形状**：在 `pkg/pluginapi/rootpolicy.go` 的 `RootCommandPolicies` 增加
-   `hostnamectl`（只 `set-hostname` + 主机名形状）、`timedatectl`（只 `set-timezone` + 白名单时区形状）、
-   `sysctl`（只 `-w` + 白名单键 + 值形状）、`mount` / `umount`（设备 + 挂载点形状）、
-   `swapon` / `swapoff`（仅 kore 自有目录内的 swap 文件）。新增命令须新增 ADR（`ADR-0022` 复审条件）。
-2. **文件类别**：在 `FileWritePrefixClasses` 增加 `/etc/hosts`（内容策略：hosts 条目 allowlist）、
-   `/etc/sysctl.d/`（内容策略：`kore-<plugin>-*.conf` + 白名单键值对）。
-   `/etc/fstab` 是**追加语义**而非整文件替换，建议单独 ADR 并明确「只追加 kore 标注段 + 可回滚」。
+1. **命令形状 + 受控 Tail**：在 `pkg/pluginapi/rootpolicy.go` 的 `RootCommandPolicies` 增加
+   `hostnamectl`（`set-hostname <fqdn>`）、`timedatectl`（`set-timezone <IANA-tz>`）、
+   `sysctl`（`-w <白名单键>=<值>`）、`mount` / `umount`（设备 + 受控挂载点）、
+   `swapon` / `swapoff`（仅 kore 自有目录内的 swap 文件），并给每个形状补**受控 Tail**
+   （每参数单独形状校验），否则用户值无法传入。新增命令须新增 ADR（`ADR-0022` 复审条件）。
+2. **文件类别**：`sysctl.conf.d` 已在 ADR-0073 落地（`/etc/sysctl.d/`、`.conf`、
+   `kore-<plugin>-*.conf`、内容策略 `host.sysctl.v1`）；发布含该类别的新 pluginapi 版本后本插件
+   即可声明。`/etc/hosts` 与 `/etc/fstab` 是**固定单文件 / 追加语义**，需先扩
+   `internal/core/filewrite` 文件模型并单独出 ADR（ADR-0073 §6 复审条件 3），本轮不落。
 3. **接线**：本插件把对应条目从 `writeRequirements` 移除（或让 `requirementMissing` 自然放行）、
    在 `info.json` 声明 `root_actions`、`requires_kore` 收窄到含该变更的内核版本、`depth_level` 升 `production`
    （并补 `tests/fault` 四类，本仓已有）。

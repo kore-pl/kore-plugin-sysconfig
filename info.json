@@ -1,8 +1,8 @@
 {
   "id": "sysconfig",
   "name": "系统设置插件",
-  "description": "面板基础能力补位：主机名 / 时区 / Swap / hosts / 内核参数 / 磁盘挂载的集中管理。只读面（系统概览、主机身份、时区与 NTP、Swap 用量、hosts 条目、内核参数、挂载清单）全部真实可用；写面依赖宿主协议层的受控通道，缺失时按 ADR-0023 / ADR-0018 如实返回 E_UNSUPPORTED 并给出补齐路径，不伪成功",
-  "version": "0.1.0",
+  "description": "面板基础能力补位：主机名 / 时区 / Swap / hosts / 内核参数 / 磁盘挂载的集中管理。只读面（系统概览、主机身份、时区与 NTP、Swap 用量、hosts 条目、内核参数、挂载清单）全部真实可用；写面按 ADR-0018/ADR-0023 只能经内核受控通道执行——ADR-0073 已在内核工作树扩了 7 个命令形状与 sysctl.conf.d 类别，但该 SDK 未发布且形状无受控 Tail（用户值无处可放），故写方法仍如实返回 E_UNSUPPORTED 并精确指向 ADR-0073 补齐路径，不伪成功",
+  "version": "0.1.1",
   "protocol": "kore.plugin.v1",
   "lifecycle": "lazy",
   "depth_level": "basic",
@@ -41,7 +41,7 @@
   "scenario_tags": [
     "ops"
   ],
-  "size_bytes": 1469751,
+  "size_bytes": 1470084,
   "requires_root": false,
   "root_actions": [],
   "presets": [

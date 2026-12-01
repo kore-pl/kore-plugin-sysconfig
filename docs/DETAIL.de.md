@@ -1,6 +1,6 @@
 # System Settings Plugin (sysconfig)
 
-> Version 0.1.0 · depth level **basic** · `lifecycle: lazy` · `protocol: kore.plugin.v1`
+> Version 0.1.1 · depth level **basic** · `lifecycle: lazy` · `protocol: kore.plugin.v1`
 
 ## What it does
 

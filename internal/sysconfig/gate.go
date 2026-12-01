@@ -1,7 +1,6 @@
 package sysconfig
 
 import (
-	"fmt"
 	"os"
 	"strings"
 
@@ -16,23 +15,30 @@ import (
 //	root_actions，由内核按**受控命令形状**代理执行（ADR-0022 的 RootCommandPolicies）。
 //	形状表是内核协议层（pkg/pluginapi/rootpolicy.go）的白名单，插件无法扩充。
 //
-// 本插件需要而宿主协议层**尚未提供**的通道（结论来自 ValidateRootAction 实测，非猜测）：
+// ADR-0073 在内核**工作树**里新增了 hostnamectl / timedatectl / sysctl / mount /
+// umount / swapon / swapoff 七个形状与 `sysctl.conf.d` 类别，但存在两条硬事实，
+// 使「解除写能力」在本仓当前不可成立（结论全部来自实测，非阅读 ADR 推断）：
 //
-//	hostnamectl set-hostname <name>   → 需 hostnamectl 形状
-//	timedatectl set-timezone <tz>     → 需 timedatectl 形状
-//	sysctl -w <key>=<value>           → 需 sysctl 形状
-//	mount / umount <dev> <dir>        → 需 mount / umount 形状
-//	swapon / swapoff <file>           → 需 swapon / swapoff 形状
-//	写 /etc/hosts、/etc/sysctl.d/、/etc/fstab → 需对应 file_write 类别
+//  1. **SDK 未发布**：本仓 go.mod 钉 pluginapi v0.4.0，该版本不含上述任何命令/类别；
+//     ADR-0073 的提交未打 tag、未 push（pkg/pluginapi 最新 tag 仍是 v0.4.0）。
+//  2. **形状无 Tail 追加面**：ADR-0073 的 7 个形状全部 Tail=0，内核执行路径是
+//     `append(声明 argv, 请求 args...)` 后 ValidateRootAppendedArgv —— 用户值无处可放。
+//     只声明固定 argv 会把主机名/时区/挂载点写死进 info.json，是伪实现，故不做。
 //
-// 因此插件**不声明**这些 root_actions（声明了就过不了内核 schema 校验、装不上），
-// 写方法一律返回 E_UNSUPPORTED + 可读下一步，**绝不伪成功**。
+// 未落地的 hosts / fstab 按 ADR-0073 §3.4 **不再虚构类名**：`hosts.file` /
+// `swap.fstab.d` 从未被内核收录，且它们的目录只能填 `/etc/`，会把任意 `/etc/*.conf`
+// 纳入全局写白名单（真放宽）。这里统一写作「待内核扩 filewrite 文件模型」。
 //
-// 闸门是**运行时自检**而非硬编码布尔：一旦内核补齐形状/类别，把它声明进 info.json
-// 并按 requires_kore 收窄后，本闸门自动放行，无需改这里的分支逻辑。自检直接调用
-// SDK 的 ValidateRootAction / FileWritePrefixClasses，所以结论与内核安装期校验同源。
+// 闸门是**运行时自检**而非硬编码布尔：直接调用 SDK 的 ValidateRootAction /
+// RootCommandPolicies / FileWritePrefixClasses，结论与内核安装期校验同源；
+// 内核补齐并发布 SDK 后，声明 root_actions + bump requires_kore 即自动放行。
 
 // shapeRequirement 是一条写通道对宿主协议层的要求。
+//
+// 本表是**真实自检**而非「内核 ADR 写了就算开放」：SDK 是插件实际链接的版本
+// （go.mod 钉 v0.4.0），ADR-0073 的形状只在内核工作树本地提交里、未打 tag/未发布，
+// 因此本插件的 ValidateRootAction 实测仍然拒绝。绝不因为「内核 ADR 说已扩」就
+// 声称能力可用——安装期校验用的是 SDK 真正链接的那份形状表。
 type shapeRequirement struct {
 	// Method 是依赖它的方法（完整方法名）。
 	Method string
@@ -46,66 +52,97 @@ type shapeRequirement struct {
 	FileDir string
 	// Why 是缺它就不能写的原因。
 	Why string
+	// NextStep 是可执行的补齐路径（失败原因精确指向 ADR/代码位置）。
+	NextStep string
 }
 
+// adr0073NextStep 是 ADR-0073 相关缺口的统一下一步口径。
+const adr0073NextStep = "需内核按 ADR-0073（kore/docs/DECISIONS/0073-host-admin-root-surface.md）" +
+	"发布包含新形状/类别的 pluginapi 版本，本插件 bump SDK 与 requires_kore 后声明 root_actions"
+
+// tailGapNextStep 是「形状已扩但无 Tail 追加面」的精确下一步。
+const tailGapNextStep = "需内核按 ADR-0073 §2.1 为对应形状补受控 Tail（每个参数单独形状校验），" +
+	"发布新 pluginapi 版本后本插件 bump SDK 并声明 root_actions；只声明固定 argv 会把用户值写死，不是实现"
+
 // writeRequirements 是本插件全部写通道对宿主的要求清单（顺序即 UI 展示顺序）。
+//
+// 类名口径（ADR-0073 §3.4 / rootpolicy-ext2 §6/§8）：
+//   - 内核已落地的类别名是 `sysctl.conf.d`（另有别名 `host.sysctl.d`，同目录同策略）；
+//   - 本插件原先用的 `hosts.file` / `swap.fstab.d` 都是**虚构类名**，内核从未收录，
+//     且它们的 Dir 只能填 `/etc/`——那会把任意 `/etc/*.conf` 纳入全局写白名单，
+//     属真放宽（ADR-0073 §3.4 明确否决）。因此未落地的 hosts/fstab **不再造类名**，
+//     统一写作「待内核扩 filewrite 模型」（单文件语义 + 受控块合并 + 块级回滚）。
 var writeRequirements = []shapeRequirement{
 	{
 		Method:     "sysconfig.hostname.set",
 		Command:    "hostnamectl",
 		SampleArgv: []string{"hostnamectl", "set-hostname", "kore-host"},
-		Why:        "改主机名需要以 root 执行 hostnamectl set-hostname，插件进程无 root（ADR-0018）",
+		Why: "改主机名需要以 root 执行 hostnamectl set-hostname <name>（ADR-0018），" +
+			"且该值必须能由用户传入；当前链接的 pluginapi SDK 无该命令形状/无可用 Tail",
+		NextStep: tailGapNextStep,
 	},
 	{
 		Method:     "sysconfig.timezone.set",
 		Command:    "timedatectl",
-		SampleArgv: []string{"timedatectl", "set-timezone", "UTC"},
-		Why:        "改时区需要以 root 执行 timedatectl set-timezone，插件进程无 root（ADR-0018）",
+		SampleArgv: []string{"timedatectl", "set-timezone", "Asia/Shanghai"},
+		Why: "改时区需要以 root 执行 timedatectl set-timezone <tz>（ADR-0018），" +
+			"且时区必须能由用户选择；当前链接的 pluginapi SDK 无该命令形状/无可用 Tail",
+		NextStep: tailGapNextStep,
 	},
 	{
-		Method:    "sysconfig.hosts.set",
-		FileClass: "hosts.file",
-		FileDir:   "/etc/hosts/",
-		Why:       "写 /etc/hosts 需要 file_write 受控类别（写前备份 + 原子写 + 账本回滚，ADR-0028/ADR-0023）",
+		Method: "sysconfig.hosts.set",
+		Why: "写 /etc/hosts 需受控的单文件写能力：写前备份 + 原子写 + 受控块合并 + 块级回滚" +
+			"（ADR-0028/ADR-0023）。现有 file_write 只做「目录 + 后缀 + 整文件替换」，无法表达固定单文件；" +
+			"按 ADR-0073 §3.4 本轮不落，禁止虚构类名",
+		NextStep: "需内核按 ADR-0073 §3.4/§6 复审条件 3 先扩 internal/core/filewrite 文件模型" +
+			"（单文件 / 受控块合并 + 块级回滚）并另出 ADR，再发布新 pluginapi 类别；" +
+			"在此之前本插件保持 E_UNSUPPORTED，且不虚构类名",
 	},
 	{
 		Method:    "sysconfig.sysctl.set",
 		FileClass: "sysctl.conf.d",
 		FileDir:   "/etc/sysctl.d/",
-		Why:       "持久化内核参数需要 file_write 受控类别写到 /etc/sysctl.d/（ADR-0028 曾规划该目录，协议类别表尚未收录）",
+		Why: "sysctl 白名单键需 `sysctl -w <key>=<value>` 形状且值可由用户传入；持久化还需 " +
+			"`sysctl.conf.d` 类别写 /etc/sysctl.d/kore-*.conf（ADR-0073 §3.4）。当前 SDK 两者均不可用",
+		NextStep: adr0073NextStep + "；命令侧另需受控 Tail",
 	},
 	{
 		Method:     "sysconfig.swap.set",
 		Command:    "swapon",
-		SampleArgv: []string{"swapon", "/var/lib/kore/data/swapfile"},
-		FileClass:  "swap.fstab.d",
-		FileDir:    "/etc/sysctl.d/",
-		Why:        "启停 swap 需要 root 执行 swapon/swapoff，fstab 追加需要受控写类别",
+		SampleArgv: []string{"swapon", "/var/lib/kore/swapfile"},
+		Why: "启停 swap 需 root 执行 swapon/swapoff <path>（ADR-0018），且路径须由用户指定；" +
+			"当前链接的 pluginapi SDK 无该命令形状/无可用 Tail；持久化 fstab 需单文件受控写模型（ADR-0073 §3.4）",
+		NextStep: tailGapNextStep + "；fstab 持久化另需内核扩 filewrite 文件模型并另出 ADR",
 	},
 	{
 		Method:     "sysconfig.disk.mount",
 		Command:    "mount",
 		SampleArgv: []string{"mount", "/dev/sdb1", "/mnt"},
-		Why:        "挂载需要以 root 执行 mount（并追加 fstab），插件进程无 root（ADR-0018）",
+		Why: "挂载需以 root 执行 mount <dev> <dir>（ADR-0018），设备和挂载点须由用户选择；" +
+			"当前链接的 pluginapi SDK 无该命令形状/无可用 Tail",
+		NextStep: tailGapNextStep,
 	},
 	{
 		Method:     "sysconfig.disk.umount",
 		Command:    "umount",
 		SampleArgv: []string{"umount", "/mnt"},
-		Why:        "卸载需要以 root 执行 umount，插件进程无 root（ADR-0018）",
+		Why: "卸载需以 root 执行 umount <dir>（ADR-0018），挂载点须由用户选择；" +
+			"当前链接的 pluginapi SDK 无该命令形状/无可用 Tail",
+		NextStep: tailGapNextStep,
 	},
 	{
 		Method:    "sysconfig.sysctl.persist",
 		FileClass: "sysctl.conf.d",
 		FileDir:   "/etc/sysctl.d/",
-		Why:       "持久化内核参数需要 file_write 受控类别写到 /etc/sysctl.d/",
+		Why: "持久化内核参数需要 `sysctl.conf.d` 类别写 /etc/sysctl.d/kore-*.conf" +
+			"（ADR-0073 §3.4，目录本就在 AllowedPrefixesV1 内，不扩大写边界）；当前链接的 SDK 类别表没有它",
+		NextStep: adr0073NextStep,
 	},
 }
 
 // ShapeBlockers 用 SDK 的真实形状表探测每条写通道，返回仍然缺失的条目。
 //
-// 同一命令形状被多个方法依赖时只报一条（按 Method 去重会丢失信息，故按 Need 去重
-// 并在 Why 里带上全部受影响方法），保证 UI 上不出现重复行。
+// 同一缺口按 Need 去重； hosts/fstab 没有虚构类名，Need 明确写「待内核扩 filewrite 模型」。
 func ShapeBlockers() []Blocker {
 	seen := make(map[string]int, len(writeRequirements))
 	blockers := make([]Blocker, 0, len(writeRequirements))
@@ -120,14 +157,10 @@ func ShapeBlockers() []Blocker {
 		}
 		seen[need] = len(blockers)
 		blockers = append(blockers, Blocker{
-			Kind: blockerKind(req),
-			Need: need,
-			Why:  req.Why + "；阻塞方法 " + req.Method,
-			NextStep: fmt.Sprintf(
-				"由内核 owner 在 pkg/pluginapi/rootpolicy.go（命令形状）或 filewrite.go 的 "+
-					"FileWritePrefixClasses（文件类别）补齐 %s，新增 ADR 后本插件 bump requires_kore "+
-					"并声明对应 root_actions，写能力即自动生效",
-				need),
+			Kind:     blockerKind(req),
+			Need:     need,
+			Why:      req.Why + "；阻塞方法 " + req.Method,
+			NextStep: req.NextStep,
 		})
 	}
 	return blockers
@@ -135,13 +168,18 @@ func ShapeBlockers() []Blocker {
 
 // requirementMissing 判定一条要求是否仍未被宿主协议层满足。
 //
-// 三个依赖独立判定，任一缺失即整条通道不可用：
-//  1. 命令形状（有 SampleArgv 时）：交给 SDK 校验一条样例 RootAction；
-//  2. file_write 类别（有 FileClass 时）：查 SDK 的类别表；
-//  3. 两者都没有 = 配置错误，按 fail-closed 判缺失。
+// 四个依赖独立判定，任一缺失即整条通道不可用：
+//  1. 命令形状（有 SampleArgv 时）：声明 argv 必须过 SDK 校验；
+//  2. 受控 Tail（动态值通道）：该命令必须至少有一条形状允许追加参数——
+//     ADR-0073 新增的 7 个命令全部 Tail=0（rootpolicy-ext2 §2），
+//     因此即使命令名进表也不能把用户值安全传给内核；
+//  3. file_write 类别（有 FileClass 时）：查 SDK 的类别表；
+//  4. 两者都没有 = 纯文件语义缺口，按 fail-closed 判缺失。
 func requirementMissing(req shapeRequirement) bool {
-	if len(req.SampleArgv) > 0 && commandShapeMissing(req) {
-		return true
+	if len(req.SampleArgv) > 0 {
+		if commandShapeMissing(req) || commandTailMissing(req.Command) {
+			return true
+		}
 	}
 	if req.FileClass != "" {
 		if _, ok := pluginapi.FileWritePrefixClasses[req.FileClass]; !ok {
@@ -161,25 +199,63 @@ func commandShapeMissing(req shapeRequirement) bool {
 	return pluginapi.ValidateRootAction(action) != nil
 }
 
-// blockerKind 归类缺口，供 UI 分组展示。
-func blockerKind(req shapeRequirement) string {
-	if len(req.SampleArgv) > 0 {
-		return "root_action_shape"
+// commandTailMissing 报告一个命令是否**完全没有**可追加参数的形状。
+//
+// 为什么必须有这一层：exec 动作的 argv 在 info.json 里写死，用户值只能走请求 args。
+// 内核执行路径是 `append(action.Argv, req.Args...)` 再 ValidateRootAppendedArgv；
+// 若形状 Tail 为空，任何用户值都会在执行期被 E_INVALID 拒绝。此时若只按命令名
+// 放行，插件只能把值写死在声明里（伪实现）。因此这里直接判「不可用」。
+func commandTailMissing(command string) bool {
+	policy, ok := pluginapi.RootCommandPolicies[command]
+	if !ok {
+		return true
 	}
-	return "file_write_class"
+	for _, pattern := range policy.Patterns {
+		if len(pattern.Tail) > 0 {
+			return false
+		}
+	}
+	return true
 }
 
-// blockerNeed 给出人话的缺失条目名。
+// blockerKind 归类缺口，供 UI 分组展示。
+//
+// 四类互不重叠：
+//   - root_action_tail：命令已进形状表，但没有受控 Tail（用户值传不进去）；
+//   - root_action_shape：命令本身还不在形状表内；
+//   - file_write_class：需要的是一个**真实存在约定**的 file_write 类别，但 SDK 尚未收录；
+//   - file_write_model：连文件模型都没有（固定单文件 / 受控块合并），需先扩内核 filewrite。
+func blockerKind(req shapeRequirement) string {
+	if len(req.SampleArgv) > 0 {
+		if _, ok := pluginapi.RootCommandPolicies[req.Command]; ok && !commandShapeMissing(req) {
+			return "root_action_tail"
+		}
+		return "root_action_shape"
+	}
+	if req.FileClass != "" {
+		return "file_write_class"
+	}
+	return "file_write_model"
+}
+
+// blockerNeed 给出人话的缺失条目名；未落地类别不再虚构类名。
 func blockerNeed(req shapeRequirement) string {
 	parts := make([]string, 0, 2)
 	if len(req.SampleArgv) > 0 {
-		parts = append(parts, "命令形状 "+req.Command)
+		if commandTailMissing(req.Command) {
+			parts = append(parts, "命令形状 "+req.Command+"（含受控 Tail）")
+		} else {
+			parts = append(parts, "命令形状 "+req.Command)
+		}
 	}
 	if req.FileClass != "" {
 		parts = append(parts, "文件类别 "+req.FileClass)
 	}
 	if len(parts) == 0 {
-		return req.Method
+		if len(req.SampleArgv) > 0 {
+			return "命令形状 " + req.Command + "（含受控 Tail）"
+		}
+		return "文件模型：待内核扩 filewrite（单文件/块合并 + 块级回滚）"
 	}
 	return strings.Join(parts, " + ")
 }
@@ -194,8 +270,8 @@ func Writable(method string) (bool, string) {
 			continue
 		}
 		if requirementMissing(req) {
-			return false, req.Why + "。当前宿主协议层尚未提供该受控通道，插件已按要求拒绝执行" +
-				"而不是伪造成功；请在内核补齐后升级本插件（详见 sysconfig.capabilities 的 blockers）"
+			return false, req.Why + "。当前链接的 SDK 无法提供该受控通道，插件如实拒绝执行" +
+				"而不是伪造成功；补齐路径：" + req.NextStep
 		}
 		return true, ""
 	}

@@ -25,20 +25,31 @@ kore 的 **系统设置插件**（面板基础能力补位：主机名 / 时区 
 写宿主文件只能经**受控文件类别**（[ADR-0028](https://github.com/kore-pl/kore/blob/main/docs/DECISIONS/0028-controlled-file-write.md) 的 `FileWritePrefixClasses`）。
 两张表都在内核协议层 `pkg/pluginapi/`，插件无法扩充。
 
-本插件需要的通道与现状（**结论由 `pluginapi.ValidateRootAction` 实测，不是猜测**）：
+本插件需要的通道与现状（**结论由 `pluginapi.ValidateRootAction` / `RootCommandPolicies` /
+`FileWritePrefixClasses` 实测，不是猜测**）：
 
-| 需要 | 用途 | 宿主协议层现状 |
+| 需要 | 用途 | 宿主协议层现状（本插件钉的 SDK v0.4.0） |
 | --- | --- | --- |
-| `hostnamectl set-hostname` | 改主机名 | 不在命令形状表 |
-| `timedatectl set-timezone` | 改时区 | 不在命令形状表 |
-| `sysctl -w` | 改内核参数 | 不在命令形状表 |
-| `mount` / `umount` | 挂载 / 卸载 | 不在命令形状表 |
-| `swapon` / `swapoff` | 启停 swap | 不在命令形状表 |
-| `file_write` 类别 `/etc/hosts` `/etc/sysctl.d/` `/etc/fstab` | 持久化 | 不在类别表 |
+| `hostnamectl set-hostname <name>` | 改主机名 | 命令形状不存在；即便存在也**无受控 Tail**（用户传不了值） |
+| `timedatectl set-timezone <tz>` | 改时区 | 同上 |
+| `sysctl -w <key>=<value>` | 改内核参数 | 同上 |
+| `mount` / `umount` | 挂载 / 卸载 | 同上 |
+| `swapon` / `swapoff` | 启停 swap | 同上 |
+| `file_write` 类别 `sysctl.conf.d` | 持久化内核参数 | 类别不存在（内核工作树已加，SDK 未发布） |
+| `/etc/hosts`、`/etc/fstab` | 固定单文件写 | **无对应文件模型**：现有 `file_write` 只做「目录 + 后缀 + 整文件替换」，唯一能填的 `Dir` 是 `/etc/`，等于放开任意 `/etc/*.conf`（ADR-0073 §3.4 否决） |
+
+**为什么不能靠「把命令名加进白名单」就解开**：[ADR-0073](https://github.com/kore-pl/kore/blob/main/docs/DECISIONS/0073-host-admin-root-surface.md)
+在内核工作树新增了上述 7 个命令形状，但它们的**受控 Tail 全为空**（`Tail=0`），
+即声明 `argv` 之后**禁止任何追加参数**。而内核执行路径是
+`append(声明 argv, 请求 args...)` 后再过 `ValidateRootAppendedArgv`——
+主机名 / 时区 / 挂载点这些**用户值只能在请求 args 里给**。于是只有两条路：
+把值写死进 `info.json` 的 `argv`（伪实现，改不了任何东西），或在执行期被内核拒绝。
+本插件选**第三条：如实报不可用**。
 
 因此：**不声明**这些 `root_actions`（声明了过不了内核 schema 校验、装不上），
 写方法返回 `E_UNSUPPORTED`，并在 `sysconfig.capabilities` 里逐条列出缺什么、
-由谁在哪个文件补齐。**闸门是运行时自检**——内核补齐后本插件自动放行，不需要改代码逻辑。
+由谁在哪个文件补齐。**闸门是运行时自检**——内核补齐受控 Tail 并发布 SDK 后，
+本插件声明 `root_actions` + bump `requires_kore` 即自动放行，不需要改判定逻辑。
 
 ## 方法表
 
@@ -90,7 +101,7 @@ make dist     # 确定性打包 dist/sysconfig-<ver>.tar.gz（连跑两次 sha �
 - **行为准则**：[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 - **兼容性**：`protocol: kore.plugin.v1` · `requires_kore: >=0.1.0 <0.2.0` · `lifecycle: lazy` · 深度等级 `basic`。
 - **验证方式**：本地 `make check` 优先（GitHub CI 只手动触发，Gitea CI 按版本 tag 触发；发布前 `make dist` 连跑两次核对 sha 一致）。
-- **发布产物**：`make dist` → `dist/sysconfig-0.1.0.tar.gz` + `.sha256`（位级可复现，连跑两次 sha 相同）。
+- **发布产物**：`make dist` → `dist/sysconfig-0.1.1.tar.gz` + `.sha256`（位级可复现，连跑两次 sha 相同）。
 - **相关仓库**：[索引 kore-plugins](https://github.com/kore-pl/kore-plugins) · [协议文档](https://github.com/kore-pl/kore/blob/main/docs/PLUGIN-PROTOCOL.md) · [SDK 指南](https://github.com/kore-pl/kore/blob/main/docs/PLUGIN-SDK.md)
 
 <!-- oss:end -->

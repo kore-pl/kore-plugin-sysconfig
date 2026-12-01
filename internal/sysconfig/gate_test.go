@@ -26,7 +26,9 @@ func TestShapeBlockersNonEmpty(t *testing.T) {
 		if blocker.Need == "" || blocker.Why == "" || blocker.NextStep == "" {
 			t.Fatalf("blocker 字段不完整：%+v", blocker)
 		}
-		if blocker.Kind != "root_action_shape" && blocker.Kind != "file_write_class" {
+		switch blocker.Kind {
+		case "root_action_shape", "root_action_tail", "file_write_class", "file_write_model":
+		default:
 			t.Fatalf("未知 blocker.Kind=%q", blocker.Kind)
 		}
 	}
@@ -203,11 +205,155 @@ func TestMethodCapabilitiesCoverBusinessVerbs(t *testing.T) {
 // TestBlockerTextIsActionable 断言阻塞说明里带可执行下一步（不是空话）。
 func TestBlockerTextIsActionable(t *testing.T) {
 	for _, blocker := range ShapeBlockers() {
-		if !strings.Contains(blocker.NextStep, "pkg/pluginapi") {
-			t.Fatalf("blocker.NextStep 必须指向具体代码位置：%q", blocker.NextStep)
+		// 下一步必须能落到「哪份 ADR / 哪个内核文件」，不是空话。
+		if !strings.Contains(blocker.NextStep, "ADR-") {
+			t.Fatalf("blocker.NextStep 必须指向具体 ADR：%q", blocker.NextStep)
 		}
-		if !strings.Contains(blocker.NextStep, "ADR") {
-			t.Fatalf("blocker.NextStep 必须说明需要 ADR：%q", blocker.NextStep)
+		if !strings.Contains(blocker.NextStep, "pluginapi") &&
+			!strings.Contains(blocker.NextStep, "filewrite") {
+			t.Fatalf("blocker.NextStep 必须指向具体代码位置（pluginapi / filewrite）：%q", blocker.NextStep)
+		}
+	}
+}
+
+// ---- ADR-0073 类名口径与 Tail 缺口判据（0.1.1）----
+//
+// 本组断言把「类名对齐」与「Tail 是真实阻塞」两件事锁成可执行判据：
+// 一旦内核补了 Tail 或发布了含 sysctl.conf.d 的 SDK，这里会红，提醒去实现执行路径。
+
+// TestFileClassNamesAlignedWithKernel 断言本插件只引用内核**真实存在**的类别名。
+//
+// `hosts.file` / `swap.fstab.d` 是 0.1.0 虚构的类名（内核从未收录），
+// ADR-0073 §3.4 明确因「Dir 只能填 /etc/ → 等于放开任意 /etc/*.conf」而否决。
+// 本测试确保它们不会回来。
+func TestFileClassNamesAlignedWithKernel(t *testing.T) {
+	allowed := map[string]struct{}{"sysctl.conf.d": {}}
+	for _, req := range writeRequirements {
+		if req.FileClass == "" {
+			continue
+		}
+		if _, ok := allowed[req.FileClass]; !ok {
+			t.Fatalf("%s 引用了非内核类别名 %q（禁止虚构类名，ADR-0073 §3.4）",
+				req.Method, req.FileClass)
+		}
+	}
+	// 反向：仓库内不得再出现两个被否决的虚构类名。
+	for _, banned := range []string{"hosts.file", "swap.fstab.d"} {
+		for _, req := range writeRequirements {
+			if req.FileClass == banned {
+				t.Fatalf("类名 %q 已被 ADR-0073 §3.4 否决，不得再出现在 gate 表中", banned)
+			}
+		}
+	}
+}
+
+// TestUnlandedFileTargetsHaveNoFakeClass 断言 hosts / fstab 走「待扩模型」而非虚构类别。
+func TestUnlandedFileTargetsHaveNoFakeClass(t *testing.T) {
+	for _, method := range []string{"sysconfig.hosts.set"} {
+		found := false
+		for _, req := range writeRequirements {
+			if req.Method != method {
+				continue
+			}
+			found = true
+			if req.FileClass != "" {
+				t.Fatalf("%s 不得声明 file_write 类别（内核无对应文件模型），实际 %q",
+					method, req.FileClass)
+			}
+			if !strings.Contains(req.NextStep, "filewrite") {
+				t.Fatalf("%s 的下一步必须指向内核 filewrite 文件模型，实际 %q", method, req.NextStep)
+			}
+		}
+		if !found {
+			t.Fatalf("%s 未登记写通道要求", method)
+		}
+	}
+}
+
+// TestDynamicValueMethodsBlockedByMissingTail 断言「需要用户传值」的方法因缺 Tail 而阻塞。
+//
+// 这是本版本最核心的诚实判据：ADR-0073 的 7 个形状 Tail=0，用户值无处可放；
+// 若有人只把命令名声明进 root_actions 就想放行，本测试与内核执行期校验都会拒绝，
+// 但本测试更早、更可读。
+func TestDynamicValueMethodsBlockedByMissingTail(t *testing.T) {
+	for _, method := range []string{
+		"sysconfig.hostname.set",
+		"sysconfig.timezone.set",
+		"sysconfig.swap.set",
+		"sysconfig.disk.mount",
+		"sysconfig.disk.umount",
+	} {
+		var command string
+		for _, req := range writeRequirements {
+			if req.Method == method {
+				command = req.Command
+			}
+		}
+		if command == "" {
+			t.Fatalf("%s 未登记命令名", method)
+		}
+		// 只要该命令在 SDK 里根本没有可追加形状，方法就必须被判阻塞。
+		if policy, ok := pluginapi.RootCommandPolicies[command]; ok && commandHasTail(policy) {
+			t.Fatalf("%s 的 %s 在 SDK 中已有受控 Tail，应改为实现执行路径而不是继续报阻塞",
+				method, command)
+		}
+		ok, reason := Writable(method)
+		if ok {
+			t.Fatalf("%s 不应被放行：%s 无受控 Tail，用户值无法安全传入", method, command)
+		}
+		if !strings.Contains(reason, "Tail") && !strings.Contains(reason, "插件") {
+			t.Fatalf("%s 的拒绝原因未说明 Tail 缺口：%q", method, reason)
+		}
+	}
+}
+
+// commandHasTail 报告一条命令策略是否至少有一条形状允许追加参数。
+func commandHasTail(policy pluginapi.CommandPolicy) bool {
+	for _, pattern := range policy.Patterns {
+		if len(pattern.Tail) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// TestReasonsPointToADR0073 断言阻塞理由精确指向 ADR-0073，而不是泛泛「等内核」。
+func TestReasonsPointToADR0073(t *testing.T) {
+	for _, method := range writeMethods {
+		_, reason := Writable(method)
+		if !strings.Contains(reason, "ADR-0073") {
+			t.Fatalf("%s 的拒绝原因必须精确指向 ADR-0073，实际 %q", method, reason)
+		}
+	}
+}
+
+// TestBlockerKindClassification 锁定四类缺口的归类，避免「真实类别缺口」被
+// 笼统说成「要扩文件模型」（会误导维护者去改错的层）。
+func TestBlockerKindClassification(t *testing.T) {
+	byNeed := map[string]string{}
+	for _, blocker := range ShapeBlockers() {
+		byNeed[blocker.Need] = blocker.Kind
+	}
+	// sysctl 系列：内核已落地的真实类别名，缺的是 SDK 尚未收录 → file_write_class。
+	for need, kind := range byNeed {
+		if strings.Contains(need, "sysctl.conf.d") && kind != "file_write_class" {
+			t.Fatalf("%q 应归类为 file_write_class，实际 %q", need, kind)
+		}
+	}
+	// hosts/fstab：连文件模型都没有（固定单文件），且不得虚构类名 → file_write_model。
+	for need, kind := range byNeed {
+		if strings.Contains(need, "filewrite") && kind != "file_write_model" {
+			t.Fatalf("%q 应归类为 file_write_model，实际 %q", need, kind)
+		}
+	}
+	// 需用户传值的命令：形状缺失或 Tail 缺失，都属于 root_action_*。
+	for need, kind := range byNeed {
+		for _, cmd := range []string{"hostnamectl", "timedatectl", "swapon", "mount", "umount"} {
+			if strings.Contains(need, cmd) {
+				if kind != "root_action_shape" && kind != "root_action_tail" {
+					t.Fatalf("%q 应归类为 root_action_*，实际 %q", need, kind)
+				}
+			}
 		}
 	}
 }

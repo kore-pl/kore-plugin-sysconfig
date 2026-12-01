@@ -5,6 +5,41 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-02
+
+### Changed
+
+- **写通道闸门精确化（无能力解除）**：写方法仍全部返回 `E_UNSUPPORTED`，**未解除任何写能力**。
+  本次只把「为什么不可写」从泛泛的「宿主未提供通道」升级为可复核的精确证据链。
+  - 新增**受控 Tail 探测**：内核执行路径是 `append(声明 argv, 请求 args...)` 后再过
+    `ValidateRootAppendedArgv`。ADR-0073 新增的 7 个命令形状（`hostnamectl` / `timedatectl` /
+    `sysctl` / `mount` / `umount` / `swapon` / `swapoff`）**全部 `Tail=0`**，即禁止任何追加参数——
+    主机名 / 时区 / 挂载点这类**用户值无处可放**。只把值写死进 `info.json` 的 `argv` 是伪实现，
+    因此这类方法按「缺受控 Tail」判阻塞，而不是按「命令名不在白名单」笼统报错。
+  - 拒绝原因**逐条指向 ADR-0073**（`docs/DECISIONS/0073-host-admin-root-surface.md`）与具体补齐路径，
+    不再让用户/维护者对着一句「宿主未提供」猜。
+- **类名口径对齐 ADR-0073 §3.4（删除两个虚构类名）**：`hosts.file` 与 `swap.fstab.d` 是 0.1.0
+  自造的类别名，内核从未收录。ADR-0073 §3.4 明确否决为 `/etc/hosts`、`/etc/fstab` 造类别：
+  现有 `file_write` 模型只做「目录 + 强制后缀 + 整文件替换」，固定单文件唯一能填的 `Dir` 是
+  `/etc/`，那等于把**任意 `/etc/*.conf`** 纳入全局写白名单（真放宽）。现在：
+  - 实际引用的类别只有内核已落地的 **`sysctl.conf.d`**（`/etc/sysctl.d/`、`.conf`，
+    文件名 `kore-<plugin>-*.conf`），它本就在 `AllowedPrefixesV1` 内，**不扩大写边界**；
+  - hosts / fstab 改为披露「**待内核扩 `internal/core/filewrite` 文件模型**（单文件语义 +
+    受控块合并 + 块级回滚），并另出 ADR」，**不再虚构类名**。
+
+### Fixed
+
+- `capabilities` 的 `blockers` 分类新增 `root_action_tail`（命令已进表但无追加面）与
+  `file_write_model`（需扩内核文件模型），旧的 `file_write_class` 保留用于真实类别缺失。
+
+### Notes
+
+- **本版本没有解除任何写能力**，`depth_level` 仍为 `basic`、`root_actions` 仍为空、
+  `requires_root` 仍为 `false`。理由见上：ADR-0073 的形状只存在于内核**工作树本地提交**
+  （未打 tag、未 push），本插件钉的 `pluginapi v0.4.0` 不含这些形状与类别；即便 SDK 发布，
+  `Tail=0` 仍使「用户传值」不可行。补齐后再按正常流程声明 `root_actions` 并 bump `requires_kore`。
+- `TestWriteMethodsNeverSucceed` 等「不得伪成功」红线断言保持不变并继续常驻。
+
 ## [0.1.0] - 2026-12-01
 
 ### Added
