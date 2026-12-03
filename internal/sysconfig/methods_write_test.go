@@ -36,8 +36,9 @@ func expectUnsupported(t *testing.T, rt *Runtime, method, params string) {
 	if perr == nil {
 		t.Fatalf("%s(%s) 不得返回成功（写面未实现，禁止伪成功）", method, params)
 	}
-	if perr.Code != pluginapi.E_UNSUPPORTED {
-		t.Fatalf("%s(%s) 期望 E_UNSUPPORTED，实际 %s: %s", method, params, perr.Code, perr.Message)
+	// 无通道时按层分叉：协议/实现层未接线 → E_UNSUPPORTED；已接线但缺通道 → E_NEED_ROOT。
+	if perr.Code != pluginapi.E_UNSUPPORTED && perr.Code != pluginapi.E_NEED_ROOT {
+		t.Fatalf("%s(%s) 期望 E_UNSUPPORTED/E_NEED_ROOT，实际 %s: %s", method, params, perr.Code, perr.Message)
 	}
 	if perr.Message == "" {
 		t.Fatalf("%s(%s) 必须给出可读原因", method, params)
@@ -185,8 +186,8 @@ func TestWriteMethodsNeverSucceed(t *testing.T) {
 		if perr == nil {
 			t.Fatalf("%s 返回成功（result=%s），违反「不得伪成功」红线", method, string(result))
 		}
-		if perr.Code != pluginapi.E_UNSUPPORTED {
-			t.Fatalf("%s 期望 E_UNSUPPORTED，实际 %s: %s", method, perr.Code, perr.Message)
+		if perr.Code != pluginapi.E_UNSUPPORTED && perr.Code != pluginapi.E_NEED_ROOT {
+			t.Fatalf("%s 期望 E_UNSUPPORTED/E_NEED_ROOT，实际 %s: %s", method, perr.Code, perr.Message)
 		}
 	}
 }

@@ -5,6 +5,34 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-04
+
+### Added
+
+- **解除主机管理写能力的结构性阻塞**：`hostname.set` / `timezone.set` / `sysctl.set` /
+  `swap.set`（enable/disable） / `disk.mount` / `disk.umount` 落地真实执行路径——
+  root 直跑或低权经内核 root-action 通道，参数走 ADR-0073 受控 Tail（hostname / 时区 /
+  `k=v` / 设备 / 挂载点 / kore 交换文件路径），执行后**回读** `/proc/sys`、时区、
+  `/proc/swaps`、`/proc/self/mountinfo` 校验，未生效返回 `E_UPSTREAM`。
+- **SDK 升级**：`pkg/pluginapi` v0.4.0 → v0.5.0（ADR-0073 Tail 形状随该版本发布）；
+  `requires_kore` 收紧为 `>=0.1.15 <0.2.0`。
+- `info.json` 声明 7 条 `root_actions`（hostnamectl / timedatectl / sysctl / swapon /
+  swapoff / mount / umount）与 `depth_level: production`。
+- `rootaction_client.go`：UDS + bearer 的 root-action 客户端（与 service / firewall 同口径）。
+
+### Changed
+
+- `sysconfig.capabilities` 与各 `*.get` 的 `writable` 改为运行期真实判定：
+  「协议形状 + 本插件已接线 + root/通道」三者齐备才为 true；不可用时逐层给原因。
+- `gate.go` 注释与测试同步到当前事实（不再声称「SDK 未发布 / Tail=0」）。
+
+### Security
+
+- 宿主保护仍在形状层：`kernel.*`、`vm.overcommit*`、`net.ipv4.ip_forward` 等高风险
+  参数无形状可匹配；关键挂载点与整盘设备在执行前拒绝。
+- `hosts.set` / `sysctl.persist` / `swap create/remove` 未接线，继续 `E_UNSUPPORTED`，
+  不虚构文件写类别、不返回空成功。
+
 ## [0.1.1] - 2026-12-02
 
 ### Changed

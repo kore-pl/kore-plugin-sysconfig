@@ -1,6 +1,7 @@
 package sysconfig
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 
@@ -15,30 +16,24 @@ import (
 //	root_actions，由内核按**受控命令形状**代理执行（ADR-0022 的 RootCommandPolicies）。
 //	形状表是内核协议层（pkg/pluginapi/rootpolicy.go）的白名单，插件无法扩充。
 //
-// ADR-0073 在内核**工作树**里新增了 hostnamectl / timedatectl / sysctl / mount /
-// umount / swapon / swapoff 七个形状与 `sysctl.conf.d` 类别，但存在两条硬事实，
-// 使「解除写能力」在本仓当前不可成立（结论全部来自实测，非阅读 ADR 推断）：
+// 当前状态（2026-12-04，插件 v0.2.0）：
 //
-//  1. **SDK 未发布**：本仓 go.mod 钉 pluginapi v0.4.0，该版本不含上述任何命令/类别；
-//     ADR-0073 的提交未打 tag、未 push（pkg/pluginapi 最新 tag 仍是 v0.4.0）。
-//  2. **形状无 Tail 追加面**：ADR-0073 的 7 个形状全部 Tail=0，内核执行路径是
-//     `append(声明 argv, 请求 args...)` 后 ValidateRootAppendedArgv —— 用户值无处可放。
-//     只声明固定 argv 会把主机名/时区/挂载点写死进 info.json，是伪实现，故不做。
+//	ADR-0073 增补已在内核发布（pluginapi v0.5.0）：hostnamectl / timedatectl /
+//	sysctl / mount / umount / swapon / swapoff 七个形状都带受控 Tail，用户值
+//	（主机名 / 时区 / k=v / 设备 / 挂载点 / 交换文件路径）可以安全追加，
+//	由内核按形状逐位校验并在受保护单元/关键挂载点上拒绝。
+//	本插件已接线 6 类写动作的执行与回读；hosts.set 与 sysctl.persist 仍需要
+//	单文件受控块写入（ADR-0028/ADR-0073 §3.4），本版本未接线，继续 E_UNSUPPORTED。
 //
-// 未落地的 hosts / fstab 按 ADR-0073 §3.4 **不再虚构类名**：`hosts.file` /
-// `swap.fstab.d` 从未被内核收录，且它们的目录只能填 `/etc/`，会把任意 `/etc/*.conf`
-// 纳入全局写白名单（真放宽）。这里统一写作「待内核扩 filewrite 文件模型」。
-//
-// 闸门是**运行时自检**而非硬编码布尔：直接调用 SDK 的 ValidateRootAction /
-// RootCommandPolicies / FileWritePrefixClasses，结论与内核安装期校验同源；
-// 内核补齐并发布 SDK 后，声明 root_actions + bump requires_kore 即自动放行。
+// 闸门是**运行时自检**而非硬编码布尔：协议层调用 SDK 的 ValidateRootAction /
+// RootCommandPolicies / FileWritePrefixClasses（与内核安装期校验同源），
+// 再叠加「本插件是否已实现」与「是否有 root/通道」两层判定，三者齐备才放行。
 
 // shapeRequirement 是一条写通道对宿主协议层的要求。
 //
 // 本表是**真实自检**而非「内核 ADR 写了就算开放」：SDK 是插件实际链接的版本
-// （go.mod 钉 v0.4.0），ADR-0073 的形状只在内核工作树本地提交里、未打 tag/未发布，
-// 因此本插件的 ValidateRootAction 实测仍然拒绝。绝不因为「内核 ADR 说已扩」就
-// 声称能力可用——安装期校验用的是 SDK 真正链接的那份形状表。
+// （go.mod 钉 v0.5.0），结论与内核安装期校验同源。绝不因为「内核 ADR 说已扩」就
+// 声称能力可用——只有 SDK 真正提供的形状与类别才算数。
 type shapeRequirement struct {
 	// Method 是依赖它的方法（完整方法名）。
 	Method string
@@ -260,6 +255,58 @@ func blockerNeed(req shapeRequirement) string {
 	return strings.Join(parts, " + ")
 }
 
+// writeImplemented 报告本插件是否为该方法接线了真实执行路径。
+//
+// 为什么与 Writable 分开：宿主协议层具备形状/类别 ≠ 插件已经实现了执行。
+// hosts.set 与 sysctl.persist 仍需要受控文件写客户端（fstab / sysctl.d），
+// 本版本未接线，必须继续如实拒绝，不能因为「SDK 里有类别」就宣称可用。
+var writeImplemented = map[string]bool{
+	"sysconfig.hostname.set": true,
+	"sysconfig.timezone.set": true,
+	"sysconfig.swap.set":     true,
+	"sysconfig.sysctl.set":   true,
+	"sysconfig.disk.mount":   true,
+	"sysconfig.disk.umount":  true,
+}
+
+// writeBlocked 是写方法的统一闸门：协议层形状 + 本插件实现 + 提权通道三者齐备才放行。
+//
+// 不可用原因按层分叉（用户据此知道该改什么）：
+//   - 协议层缺形状/类别 → E_UNSUPPORTED（升级内核）；
+//   - 插件未实现 → E_UNSUPPORTED（升级插件）；
+//   - 非 root 且无通道 → E_NEED_ROOT（确认 kored 以 root 运行）。
+func (r *Runtime) writeBlocked(method string) *pluginapi.Error {
+	ok, reason := Writable(method)
+	if !ok {
+		return unsupported(reason)
+	}
+	if !writeImplemented[method] {
+		return unsupported(method + " 需要受控文件写通道（受控块合并 + 块级回滚），" +
+			"本版本尚未接线；当前只提供运行时修改，持久化请在宿主终端完成")
+	}
+	if !r.isRoot() && r.opts.RootAction == nil {
+		return &pluginapi.Error{
+			Code:    pluginapi.E_NEED_ROOT,
+			Message: method + " 需要宿主 root 权限：当前进程非 root 且内核未注入 root-action 通道",
+			Detail: func() json.RawMessage {
+				detail, _ := json.Marshal(struct {
+					Hint string `json:"hint"`
+				}{Hint: "请确认 kored 以 root 运行并升级到包含 ADR-0073 Tail 的内核版本；本条未执行"})
+				return detail
+			}(),
+		}
+	}
+	return nil
+}
+
+// writeAvailable 是只读页展示写能力用的判定：把闸门结论压成 (是否可用, 原因)。
+func (r *Runtime) writeAvailable(method string) (bool, string) {
+	if perr := r.writeBlocked(method); perr != nil {
+		return false, perr.Message
+	}
+	return true, ""
+}
+
 // Writable 报告某写方法当前是否具备写入通道；第二个返回值是不可写原因。
 //
 // 所有写方法都经这一个出口，保证「一处判定、全站一致」——不会出现某个方法
@@ -303,13 +350,19 @@ var writeMethods = []string{
 }
 
 // capabilitiesReport 汇总当前可用性：只读恒可用，写按闸门判定。
-func capabilitiesReport(pluginID, version string, root bool) Capabilities {
+func capabilitiesReport(pluginID, version string, root, hasChannel bool) Capabilities {
 	methods := make([]MethodCapability, 0, len(readMethods)+len(writeMethods))
 	for _, method := range readMethods {
 		methods = append(methods, MethodCapability{Method: method, Effect: "read", Available: true})
 	}
 	for _, method := range writeMethods {
 		ok, reason := Writable(method)
+		if ok && !writeImplemented[method] {
+			ok, reason = false, method+" 需要受控文件写通道，本版本尚未接线"
+		}
+		if ok && !root && !hasChannel {
+			ok, reason = false, "需要宿主 root 权限：当前进程非 root 且内核未注入 root-action 通道"
+		}
 		methods = append(methods, MethodCapability{
 			Method: method, Effect: "write", Available: ok, Reason: reason,
 		})

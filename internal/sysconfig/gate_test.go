@@ -34,18 +34,29 @@ func TestShapeBlockersNonEmpty(t *testing.T) {
 	}
 }
 
-// TestAllWriteMethodsBlocked 断言全部写方法当前都被闸门拦下（fail-closed）。
-func TestAllWriteMethodsBlocked(t *testing.T) {
+// TestWriteMethodsGateByLayer 断言闸门按层判定：已接线的动态值方法在协议层放行，
+// 未接线的文件写入仍被拦下且给原因。
+func TestWriteMethodsGateByLayer(t *testing.T) {
+	rt := NewRuntime(Options{Root: "/", RootUser: boolPtr(false)})
 	for _, method := range writeMethods {
 		ok, reason := Writable(method)
-		if ok {
-			t.Fatalf("%s 不应被放行（宿主无对应受控通道）", method)
-		}
-		if reason == "" {
+		if !ok && reason == "" {
 			t.Fatalf("%s 被拦下但没给原因", method)
+		}
+		if writeImplemented[method] && !ok {
+			t.Fatalf("%s 已接线且协议层有形状，协议层不应拦", method)
+		}
+		// 未接线的方法即使协议层有类别，运行期闸门也必须拦住。
+		if !writeImplemented[method] {
+			if perr := rt.writeBlocked(method); perr == nil {
+				t.Fatalf("%s 未接线，运行期闸门必须拦住", method)
+			}
 		}
 	}
 }
+
+// boolPtr 返回指向 v 的指针（测试用）。
+func boolPtr(v bool) *bool { return &v }
 
 // TestReadMethodsNeverBlocked 断言只读方法永远不依赖写通道。
 func TestReadMethodsNeverBlocked(t *testing.T) {
@@ -84,7 +95,7 @@ func TestWriteRequirementTableCoversWriteMethods(t *testing.T) {
 
 // TestCapabilitiesReportShape 校验 capabilities 输出的结构完整性。
 func TestCapabilitiesReportShape(t *testing.T) {
-	report := capabilitiesReport("sysconfig", "0.1.0", false)
+	report := capabilitiesReport("sysconfig", "0.1.0", false, true)
 	if report.PluginID != "sysconfig" || report.Version != "0.1.0" {
 		t.Fatalf("自我标识错误：%+v", report)
 	}
@@ -98,10 +109,12 @@ func TestCapabilitiesReportShape(t *testing.T) {
 				t.Fatalf("只读方法 %s 不应不可用", method.Method)
 			}
 		case "write":
-			if method.Available {
-				t.Fatalf("写方法 %s 当前应不可用", method.Method)
+			want := writeImplemented[method.Method]
+			if method.Available != want {
+				t.Fatalf("写方法 %s available=%v，期望 %v（以 writeImplemented 为准）",
+					method.Method, method.Available, want)
 			}
-			if method.Reason == "" {
+			if !method.Available && method.Reason == "" {
 				t.Fatalf("不可用的写方法 %s 必须给原因", method.Method)
 			}
 		default:
@@ -133,15 +146,31 @@ func TestInfoJSONHonestDeclaration(t *testing.T) {
 	if info.ID != "sysconfig" {
 		t.Fatalf("id=%q", info.ID)
 	}
-	// 当前写通道全缺 → 必须如实声明 basic + 无 root_actions。
-	if len(info.RootActions) != 0 {
-		t.Fatalf("宿主无受控通道时不得声明 root_actions（当前 %d 条）", len(info.RootActions))
+	// 7 条 root_actions 必须精确对应已接线的 7 个受控命令（不多不少）。
+	want := map[string]bool{
+		"hostnamectl": true, "timedatectl": true, "sysctl": true,
+		"swapon": true, "swapoff": true, "mount": true, "umount": true,
+	}
+	if len(info.RootActions) != len(want) {
+		t.Fatalf("root_actions=%d 条，期望 %d 条", len(info.RootActions), len(want))
+	}
+	for _, action := range info.RootActions {
+		if len(action.Argv) == 0 {
+			t.Fatalf("root_action %s 没有 argv", action.ID)
+		}
+		if !want[action.Argv[0]] {
+			t.Fatalf("root_action %s 的命令 %q 不在已接线命令集里", action.ID, action.Argv[0])
+		}
+		delete(want, action.Argv[0])
+	}
+	if len(want) != 0 {
+		t.Fatalf("以下命令缺少 root_action 声明：%v", want)
 	}
 	if info.RequiresRoot {
-		t.Fatal("没有 root_actions 时不应声明 requires_root=true（会误导用户以为已获提权）")
+		t.Fatal("插件自身不以 root 运行，不应声明 requires_root=true")
 	}
-	if info.DepthLevel != "basic" {
-		t.Fatalf("写面未实现时深度等级必须如实声明 basic，实际 %q", info.DepthLevel)
+	if info.DepthLevel != "production" {
+		t.Fatalf("写面已接线时深度等级应为 production，实际 %q", info.DepthLevel)
 	}
 }
 
@@ -270,12 +299,12 @@ func TestUnlandedFileTargetsHaveNoFakeClass(t *testing.T) {
 	}
 }
 
-// TestDynamicValueMethodsBlockedByMissingTail 断言「需要用户传值」的方法因缺 Tail 而阻塞。
-//
-// 这是本版本最核心的诚实判据：ADR-0073 的 7 个形状 Tail=0，用户值无处可放；
-// 若有人只把命令名声明进 root_actions 就想放行，本测试与内核执行期校验都会拒绝，
-// 但本测试更早、更可读。
-func TestDynamicValueMethodsBlockedByMissingTail(t *testing.T) {
+// TestDynamicValueMethodsUnblockedByTail 断言「需要用户传值」的方法已具备受控 Tail，
+// 并且本插件确实接线了执行路径（否则只能继续如实拒绝）。
+func TestDynamicValueMethodsUnblockedByTail(t *testing.T) {
+	rt := NewRuntime(Options{Root: "/", RootAction: func(string, []string) ([]byte, int, error) {
+		return nil, 0, nil
+	}})
 	for _, method := range []string{
 		"sysconfig.hostname.set",
 		"sysconfig.timezone.set",
@@ -292,17 +321,21 @@ func TestDynamicValueMethodsBlockedByMissingTail(t *testing.T) {
 		if command == "" {
 			t.Fatalf("%s 未登记命令名", method)
 		}
-		// 只要该命令在 SDK 里根本没有可追加形状，方法就必须被判阻塞。
-		if policy, ok := pluginapi.RootCommandPolicies[command]; ok && commandHasTail(policy) {
-			t.Fatalf("%s 的 %s 在 SDK 中已有受控 Tail，应改为实现执行路径而不是继续报阻塞",
-				method, command)
+		policy, ok := pluginapi.RootCommandPolicies[command]
+		if !ok {
+			t.Fatalf("SDK 缺少命令 %s 的策略", command)
 		}
-		ok, reason := Writable(method)
-		if ok {
-			t.Fatalf("%s 不应被放行：%s 无受控 Tail，用户值无法安全传入", method, command)
+		if !commandHasTail(policy) {
+			t.Fatalf("%s 的 %s 仍无受控 Tail，用户值无法安全传入", method, command)
 		}
-		if !strings.Contains(reason, "Tail") && !strings.Contains(reason, "插件") {
-			t.Fatalf("%s 的拒绝原因未说明 Tail 缺口：%q", method, reason)
+		if ok, _ := Writable(method); !ok {
+			t.Fatalf("%s 协议层应已放行", method)
+		}
+		if !writeImplemented[method] {
+			t.Fatalf("%s 未接线执行路径", method)
+		}
+		if perr := rt.writeBlocked(method); perr != nil {
+			t.Fatalf("%s 在通道可用时应放行，实际 %v", method, perr)
 		}
 	}
 }
@@ -317,12 +350,22 @@ func commandHasTail(policy pluginapi.CommandPolicy) bool {
 	return false
 }
 
-// TestReasonsPointToADR0073 断言阻塞理由精确指向 ADR-0073，而不是泛泛「等内核」。
-func TestReasonsPointToADR0073(t *testing.T) {
-	for _, method := range writeMethods {
-		_, reason := Writable(method)
-		if !strings.Contains(reason, "ADR-0073") {
-			t.Fatalf("%s 的拒绝原因必须精确指向 ADR-0073，实际 %q", method, reason)
+// TestUnimplementedWritesStillBlocked 断言未接线的文件写入继续如实拒绝，
+// 不能因为 SDK 有了 sysctl.conf.d 类别就宣称可用。
+func TestUnimplementedWritesStillBlocked(t *testing.T) {
+	rt := NewRuntime(Options{Root: "/", RootAction: func(string, []string) ([]byte, int, error) {
+		return nil, 0, nil
+	}})
+	for _, method := range []string{"sysconfig.hosts.set", "sysconfig.sysctl.persist"} {
+		perr := rt.writeBlocked(method)
+		if perr == nil {
+			t.Fatalf("%s 尚未接线，必须继续拒绝", method)
+		}
+		if perr.Code != pluginapi.E_UNSUPPORTED {
+			t.Fatalf("%s 错误码=%q 期望 E_UNSUPPORTED", method, perr.Code)
+		}
+		if !strings.Contains(perr.Message, "受控") {
+			t.Fatalf("%s 原因未说明文件写缺口：%q", method, perr.Message)
 		}
 	}
 }

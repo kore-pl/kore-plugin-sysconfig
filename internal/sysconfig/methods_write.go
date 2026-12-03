@@ -68,7 +68,7 @@ func decodeObject(raw json.RawMessage) (map[string]json.RawMessage, *pluginapi.E
 func (r *Runtime) callHostnameSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := writeBlocked("sysconfig.hostname.set"); perr != nil {
+		if perr := r.writeBlocked("sysconfig.hostname.set"); perr != nil {
 			return nil, perr
 		}
 	}
@@ -84,18 +84,24 @@ func (r *Runtime) callHostnameSet(params json.RawMessage) (json.RawMessage, *plu
 		return nil, invalid(reason)
 	}
 	// 第 2 步：通道闸门（当前必拦）。
-	if perr := writeBlocked("sysconfig.hostname.set"); perr != nil {
+	if perr := r.writeBlocked("sysconfig.hostname.set"); perr != nil {
 		return nil, perr
 	}
-	// 第 3 步不可达：通道就绪后在此调用 root-action hostnamectl set-hostname。
-	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+	output, perr := r.execRoot("hostnamectl-set-hostname", []string{hostname})
+	if perr != nil {
+		return nil, perr
+	}
+	if perr := r.verifyHostname(hostname); perr != nil {
+		return nil, perr
+	}
+	return r.receipt("sysconfig.hostname.set", map[string]string{"hostname": hostname}, output)
 }
 
 // callTimezoneSet 处理 timezone.set。
 func (r *Runtime) callTimezoneSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := writeBlocked("sysconfig.timezone.set"); perr != nil {
+		if perr := r.writeBlocked("sysconfig.timezone.set"); perr != nil {
 			return nil, perr
 		}
 	}
@@ -110,17 +116,24 @@ func (r *Runtime) callTimezoneSet(params json.RawMessage) (json.RawMessage, *plu
 	if reason := validateTimezone(zone); reason != "" {
 		return nil, invalid(reason)
 	}
-	if perr := writeBlocked("sysconfig.timezone.set"); perr != nil {
+	if perr := r.writeBlocked("sysconfig.timezone.set"); perr != nil {
 		return nil, perr
 	}
-	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+	output, perr := r.execRoot("timedatectl-set-timezone", []string{zone})
+	if perr != nil {
+		return nil, perr
+	}
+	if perr := r.verifyTimezone(zone); perr != nil {
+		return nil, perr
+	}
+	return r.receipt("sysconfig.timezone.set", map[string]string{"timezone": zone}, output)
 }
 
 // callSwapSet 处理 swap.set（动作：create / enable / disable / remove）。
 func (r *Runtime) callSwapSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := writeBlocked("sysconfig.swap.set"); perr != nil {
+		if perr := r.writeBlocked("sysconfig.swap.set"); perr != nil {
 			return nil, perr
 		}
 	}
@@ -132,6 +145,8 @@ func (r *Runtime) callSwapSet(params json.RawMessage) (json.RawMessage, *plugina
 	if perr != nil {
 		return nil, perr
 	}
+	// swapPath 保存 enable/disable 要操作的交换文件路径（create 也解析，便于校验）。
+	var swapPath string
 	switch action {
 	case "create":
 		sizeMB, perr := paramInt64(fields, "size_mb")
@@ -154,7 +169,8 @@ func (r *Runtime) callSwapSet(params json.RawMessage) (json.RawMessage, *plugina
 		if perr != nil {
 			return nil, perr
 		}
-		_ = persist // 通道就绪后决定是否追加 fstab（受控写 + 账本）
+		_ = persist // fstab 持久化需要受控块写入，未接线
+		swapPath = path
 	case "enable", "disable", "remove":
 		path, perr := paramString(fields, "path")
 		if perr != nil {
@@ -163,22 +179,44 @@ func (r *Runtime) callSwapSet(params json.RawMessage) (json.RawMessage, *plugina
 		if reason := validateSwapPath(path, r.dataRoot()); reason != "" {
 			return nil, invalid(reason)
 		}
+		swapPath = path
 	case "":
 		return nil, invalid("缺少 action 字段，请指定 create / enable / disable / remove 之一")
 	default:
 		return nil, invalid("请改用合法动作：实际值 " + action + " 不被接受，请用 create / enable / disable / remove 之一")
 	}
-	if perr := writeBlocked("sysconfig.swap.set"); perr != nil {
+	if perr := r.writeBlocked("sysconfig.swap.set"); perr != nil {
 		return nil, perr
 	}
-	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+	switch action {
+	case "enable":
+		output, perr := r.execRoot("swapon-enable", []string{swapPath})
+		if perr != nil {
+			return nil, perr
+		}
+		if !r.swapActive(swapPath) {
+			return nil, notApplied("swapon 返回成功但 " + swapPath + " 未出现在 /proc/swaps")
+		}
+		return r.receipt("sysconfig.swap.set", map[string]string{"action": action, "path": swapPath, "active": "true"}, output)
+	case "disable":
+		output, perr := r.execRoot("swapoff-disable", []string{swapPath})
+		if perr != nil {
+			return nil, perr
+		}
+		if r.swapActive(swapPath) {
+			return nil, notApplied("swapoff 返回成功但 " + swapPath + " 仍在 /proc/swaps")
+		}
+		return r.receipt("sysconfig.swap.set", map[string]string{"action": action, "path": swapPath, "active": "false"}, output)
+	default:
+		return nil, unsupported("swap " + action + " 需要 mkswap/fallocate 与 fstab 受控块写入，本版本只开放对已有 kore 交换文件的 enable / disable；请在宿主终端完成 " + action)
+	}
 }
 
 // callHostsSet 处理 hosts.set（整体替换受控块内容）。
 func (r *Runtime) callHostsSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := writeBlocked("sysconfig.hosts.set"); perr != nil {
+		if perr := r.writeBlocked("sysconfig.hosts.set"); perr != nil {
 			return nil, perr
 		}
 	}
@@ -221,7 +259,7 @@ func (r *Runtime) callHostsSet(params json.RawMessage) (json.RawMessage, *plugin
 			return nil, invalid(position + "注释不能超过 256 个字符")
 		}
 	}
-	if perr := writeBlocked("sysconfig.hosts.set"); perr != nil {
+	if perr := r.writeBlocked("sysconfig.hosts.set"); perr != nil {
 		return nil, perr
 	}
 	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
@@ -231,7 +269,7 @@ func (r *Runtime) callHostsSet(params json.RawMessage) (json.RawMessage, *plugin
 func (r *Runtime) callSysctlSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := writeBlocked("sysconfig.sysctl.set"); perr != nil {
+		if perr := r.writeBlocked("sysconfig.sysctl.set"); perr != nil {
 			return nil, perr
 		}
 	}
@@ -250,17 +288,24 @@ func (r *Runtime) callSysctlSet(params json.RawMessage) (json.RawMessage, *plugi
 	if reason := validateSysctlValue(key, value); reason != "" {
 		return nil, invalid(reason)
 	}
-	if perr := writeBlocked("sysconfig.sysctl.set"); perr != nil {
+	if perr := r.writeBlocked("sysconfig.sysctl.set"); perr != nil {
 		return nil, perr
 	}
-	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+	output, perr := r.execRoot("sysctl-write", []string{key + "=" + value})
+	if perr != nil {
+		return nil, perr
+	}
+	if perr := r.verifySysctl(key, value); perr != nil {
+		return nil, perr
+	}
+	return r.receipt("sysconfig.sysctl.set", map[string]string{"key": key, "value": value}, output)
 }
 
 // callSysctlPersist 处理 sysctl.persist（把白名单参数写入 /etc/sysctl.d/ 受控文件）。
 func (r *Runtime) callSysctlPersist(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := writeBlocked("sysconfig.sysctl.persist"); perr != nil {
+		if perr := r.writeBlocked("sysconfig.sysctl.persist"); perr != nil {
 			return nil, perr
 		}
 	}
@@ -296,7 +341,7 @@ func (r *Runtime) callSysctlPersist(params json.RawMessage) (json.RawMessage, *p
 		}
 		seen[item.Key] = struct{}{}
 	}
-	if perr := writeBlocked("sysconfig.sysctl.persist"); perr != nil {
+	if perr := r.writeBlocked("sysconfig.sysctl.persist"); perr != nil {
 		return nil, perr
 	}
 	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
@@ -306,7 +351,7 @@ func (r *Runtime) callSysctlPersist(params json.RawMessage) (json.RawMessage, *p
 func (r *Runtime) callDiskMount(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := writeBlocked("sysconfig.disk.mount"); perr != nil {
+		if perr := r.writeBlocked("sysconfig.disk.mount"); perr != nil {
 			return nil, perr
 		}
 	}
@@ -328,17 +373,25 @@ func (r *Runtime) callDiskMount(params json.RawMessage) (json.RawMessage, *plugi
 	if reason := validateMountPoint(mountPoint); reason != "" {
 		return nil, invalid(reason)
 	}
-	if perr := writeBlocked("sysconfig.disk.mount"); perr != nil {
+	if perr := r.writeBlocked("sysconfig.disk.mount"); perr != nil {
 		return nil, perr
 	}
-	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+	output, perr := r.execRoot("mount-device", []string{device, mountPoint})
+	if perr != nil {
+		return nil, perr
+	}
+	if !r.mountActive(mountPoint) {
+		return nil, notApplied("mount 返回成功但 " + mountPoint + " 未出现在 /proc/self/mountinfo")
+	}
+	return r.receipt("sysconfig.disk.mount",
+		map[string]string{"device": device, "mount_point": mountPoint, "mounted": "true"}, output)
 }
 
 // callDiskUmount 处理 disk.umount。
 func (r *Runtime) callDiskUmount(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := writeBlocked("sysconfig.disk.umount"); perr != nil {
+		if perr := r.writeBlocked("sysconfig.disk.umount"); perr != nil {
 			return nil, perr
 		}
 	}
@@ -364,10 +417,18 @@ func (r *Runtime) callDiskUmount(params json.RawMessage) (json.RawMessage, *plug
 	if reason := validateMountPoint(mountPoint); reason != "" {
 		return nil, invalid(reason)
 	}
-	if perr := writeBlocked("sysconfig.disk.umount"); perr != nil {
+	if perr := r.writeBlocked("sysconfig.disk.umount"); perr != nil {
 		return nil, perr
 	}
-	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+	output, perr := r.execRoot("umount-path", []string{mountPoint})
+	if perr != nil {
+		return nil, perr
+	}
+	if r.mountActive(mountPoint) {
+		return nil, notApplied("umount 返回成功但 " + mountPoint + " 仍在 /proc/self/mountinfo")
+	}
+	return r.receipt("sysconfig.disk.umount",
+		map[string]string{"mount_point": mountPoint, "mounted": "false"}, output)
 }
 
 // emptyParams 报告 params 是否为「完全空」（null / 缺省 / 空对象）。

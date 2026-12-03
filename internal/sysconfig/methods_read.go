@@ -43,7 +43,7 @@ func (r *Runtime) callHostnameGet() (json.RawMessage, *pluginapi.Error) {
 	if dot := indexByte(hostname, '.'); dot > 0 {
 		result.FQDN = hostname
 	}
-	ok, reason := Writable("sysconfig.hostname.set")
+	ok, reason := r.writeAvailable("sysconfig.hostname.set")
 	result.Writable = ok
 	if !ok {
 		result.BlockedReason = reason
@@ -64,7 +64,7 @@ func indexByte(s string, c byte) int {
 // callTimezoneGet 读时区与 NTP 状态。
 func (r *Runtime) callTimezoneGet() (json.RawMessage, *pluginapi.Error) {
 	result := timezoneResult(r.opts.Root)
-	ok, reason := Writable("sysconfig.timezone.set")
+	ok, reason := r.writeAvailable("sysconfig.timezone.set")
 	result.Writable = ok
 	if !ok {
 		result.BlockedReason = reason
@@ -83,7 +83,7 @@ func (r *Runtime) callSwapGet() (json.RawMessage, *pluginapi.Error) {
 	}
 	result := swapResult(parseSwaps(readTrim(root+"proc/swaps")), swappiness,
 		r.dataRoot(), swapFileLimit)
-	ok, reason := Writable("sysconfig.swap.set")
+	ok, reason := r.writeAvailable("sysconfig.swap.set")
 	result.Writable = ok
 	if !ok {
 		result.BlockedReason = reason
@@ -112,7 +112,7 @@ func (r *Runtime) callHostsGet() (json.RawMessage, *pluginapi.Error) {
 		Truncated:    truncated,
 		Path:         "/" + hostsPath,
 	}
-	ok, reason := Writable("sysconfig.hosts.set")
+	ok, reason := r.writeAvailable("sysconfig.hosts.set")
 	result.Writable = ok
 	if !ok {
 		result.BlockedReason = reason
@@ -123,7 +123,7 @@ func (r *Runtime) callHostsGet() (json.RawMessage, *pluginapi.Error) {
 // callSysctlGet 读内核参数。
 func (r *Runtime) callSysctlGet() (json.RawMessage, *pluginapi.Error) {
 	result := sysctlResult(r.opts.Root)
-	ok, reason := Writable("sysconfig.sysctl.set")
+	ok, reason := r.writeAvailable("sysconfig.sysctl.set")
 	result.Writable = ok
 	if !ok {
 		result.BlockedReason = reason
@@ -144,7 +144,7 @@ func (r *Runtime) callDiskList() (json.RawMessage, *pluginapi.Error) {
 		Candidates: diskCandidates(root, mounts, swapPaths),
 		FstabPath:  "/etc/fstab",
 	}
-	ok, reason := Writable("sysconfig.disk.mount")
+	ok, reason := r.writeAvailable("sysconfig.disk.mount")
 	result.Writable = ok
 	if !ok {
 		result.BlockedReason = reason
@@ -154,5 +154,5 @@ func (r *Runtime) callDiskList() (json.RawMessage, *pluginapi.Error) {
 
 // callCapabilities 返回当前可用性矩阵（前端据此禁用写操作并给出原因）。
 func (r *Runtime) callCapabilities() (json.RawMessage, *pluginapi.Error) {
-	return encode(capabilitiesReport(r.opts.PluginID, r.opts.Version, r.isRoot()))
+	return encode(capabilitiesReport(r.opts.PluginID, r.opts.Version, r.isRoot(), r.opts.RootAction != nil))
 }

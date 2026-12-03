@@ -26,7 +26,13 @@ type Options struct {
 	Now func() time.Time
 	// RootUser 覆盖 root 判定（nil 时用 IsRoot）。
 	RootUser *bool
+	// RootAction 是内核 root-action 通道（KORE_KERNEL_SOCK/TOKEN 齐备时注入）。
+	// nil 且非 root 时写动作 fail-closed（E_NEED_ROOT），不伪成功。
+	RootAction RootActionFunc
 }
+
+// RootActionFunc 是内核 root-action 通道的调用面（ADR-0018）。
+type RootActionFunc func(actionID string, args []string) (stdout []byte, exitCode int, err error)
 
 // normalize 填充默认值。
 func (o Options) normalize() Options {

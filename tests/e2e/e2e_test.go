@@ -117,8 +117,8 @@ func TestRealWritesBlocked(t *testing.T) {
 		if perr == nil {
 			t.Fatalf("%s 不得成功（写面未实现）", method.name)
 		}
-		if perr.Code != pluginapi.E_UNSUPPORTED {
-			t.Fatalf("%s 期望 E_UNSUPPORTED，实际 %s", method.name, perr.Code)
+		if perr.Code != pluginapi.E_UNSUPPORTED && perr.Code != pluginapi.E_NEED_ROOT {
+			t.Fatalf("%s 期望 E_UNSUPPORTED/E_NEED_ROOT，实际 %s", method.name, perr.Code)
 		}
 	}
 }

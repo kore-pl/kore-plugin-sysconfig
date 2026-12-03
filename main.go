@@ -40,10 +40,11 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	rt := sysconfig.NewRuntime(sysconfig.Options{
-		Root:     "/",
-		StateDir: cfg.stateDir,
-		PluginID: cfg.id,
-		Version:  cfg.version,
+		Root:       "/",
+		StateDir:   cfg.stateDir,
+		PluginID:   cfg.id,
+		Version:    cfg.version,
+		RootAction: rootActionFunc(),
 	})
 	conn, err := net.Dial("unix", cfg.socket)
 	if err != nil {

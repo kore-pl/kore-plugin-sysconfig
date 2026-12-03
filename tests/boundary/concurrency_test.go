@@ -71,8 +71,8 @@ func TestConcurrentWriteAttemptsStayBlocked(t *testing.T) {
 	wg.Wait()
 	close(codes)
 	for code := range codes {
-		if code != pluginapi.E_UNSUPPORTED {
-			t.Fatalf("并发写请求必须全部 E_UNSUPPORTED，实际 %q", code)
+		if code != pluginapi.E_UNSUPPORTED && code != pluginapi.E_NEED_ROOT {
+			t.Fatalf("并发写请求必须全部被拒绝（E_UNSUPPORTED/E_NEED_ROOT），实际 %q", code)
 		}
 	}
 }

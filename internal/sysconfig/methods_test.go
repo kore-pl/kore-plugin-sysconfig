@@ -243,7 +243,9 @@ func TestCallHostsGetMissingFile(t *testing.T) {
 	rt := newTestRuntime(t, map[string]string{"etc/hosts.other": ""})
 	// 删掉 etc/hosts：写成空内容等价于"文件存在但为空"，这里直接建新树验证缺失分支。
 	root := writeTree(t, map[string]string{"etc/os-release": ""})
-	rt = NewRuntime(Options{Root: root, StateDir: root + "data"})
+	// 夹具以非 root 运行且不注入通道：写能力可用性按「fail-closed」展示。
+	no := false
+	rt = NewRuntime(Options{Root: root, StateDir: root + "data", RootUser: &no})
 	var result HostsResult
 	if perr := callJSON(rt, "sysconfig.hosts.get", "", &result); perr != nil {
 		t.Fatalf("文件缺失不应报错: %v", perr)

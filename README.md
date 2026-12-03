@@ -15,7 +15,8 @@ kore 的 **系统设置插件**（面板基础能力补位：主机名 / 时区 
 | 层 | 方法 | 当前状态 |
 | --- | --- | --- |
 | **只读** | `overview` / `hostname.get` / `timezone.get` / `swap.get` / `hosts.get` / `sysctl.get` / `disk.list` / `capabilities` | **全部真实可用**，读 `/proc` 与 `/etc`，不依赖 root、不调外部命令、不起子进程 |
-| **写入** | `hostname.set` / `timezone.set` / `swap.set` / `hosts.set` / `sysctl.set` / `sysctl.persist` / `disk.mount` / `disk.umount` | **参数校验完整、执行受阻**：宿主协议层缺受控通道，一律返回 `E_UNSUPPORTED` + 可读下一步，**绝不伪成功** |
+| **写入** | `hostname.set` / `timezone.set` / `swap.set`（enable/disable） / `sysctl.set` / `disk.mount` / `disk.umount` | 已接线：低权进程经内核 root-action 执行（ADR-0073 受控 Tail），执行后回读宿主状态，未生效返回 `E_UPSTREAM`，**绝不伪成功** |
+| **写入（仍受限）** | `hosts.set` / `sysctl.persist` / `swap.set`（create/remove） | 需要单文件受控块写入与 mkswap/fallocate，本版本未接线，返回 `E_UNSUPPORTED` + 可读下一步 |
 
 ### 为什么写面做不了（这不是偷懒，是硬约束）
 
@@ -63,7 +64,7 @@ kore 的 **系统设置插件**（面板基础能力补位：主机名 / 时区 
 | `sysconfig.sysctl.get` / `sysctl.get` | 白名单参数当前值 + 只读观测项（`kernel.*` / `ip_forward` 等只展示不可改） |
 | `sysconfig.disk.list` / `disk.list` | 挂载清单（含只读标记与选项）+ 未挂载分区候选 |
 | `sysconfig.capabilities` / `capabilities` | 能力矩阵：每个方法可用性 + 阻塞项与补齐路径 |
-| `sysconfig.hostname.set` 等 8 个写方法 | 参数校验 → 闸门 → `E_UNSUPPORTED`（见上节） |
+| `sysconfig.hostname.set` 等写方法 | 参数校验 → 闸门 → 受控执行 → 回读校验（未接线项仍 `E_UNSUPPORTED`） |
 
 ## 安全设计
 
