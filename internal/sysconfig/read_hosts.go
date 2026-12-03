@@ -16,9 +16,14 @@ import (
 const maxHostsRawBytes = 256 << 10
 
 // 受控块标记：kore 写入的条目只允许出现在这两个标记之间。
+//
+// 写入侧使用内核 `block_write` 的标记格式（ADR-0028 §12）；旧格式仍被读取识别，
+// 以保证升级前写入的条目在界面上仍显示为「受管条目」，下次写入时由内核块写替换。
 const (
-	hostsManagedBegin = "# >>> kore-sysconfig >>>"
-	hostsManagedEnd   = "# <<< kore-sysconfig <<<"
+	hostsManagedBegin       = "# kore:begin sysconfig"
+	hostsManagedEnd         = "# kore:end sysconfig"
+	hostsLegacyManagedBegin = "# >>> kore-sysconfig >>>"
+	hostsLegacyManagedEnd   = "# <<< kore-sysconfig <<<"
 )
 
 // parseHosts 把 /etc/hosts 内容解析为条目列表。
@@ -41,11 +46,11 @@ func parseHosts(content string) ([]HostsEntry, int) {
 	for scanner.Scan() {
 		lineNo++
 		line := strings.TrimSpace(scanner.Text())
-		if line == hostsManagedBegin {
+		if line == hostsManagedBegin || line == hostsLegacyManagedBegin {
 			inManaged = true
 			continue
 		}
-		if line == hostsManagedEnd {
+		if line == hostsManagedEnd || line == hostsLegacyManagedEnd {
 			inManaged = false
 			continue
 		}

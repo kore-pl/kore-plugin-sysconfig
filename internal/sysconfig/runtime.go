@@ -32,7 +32,10 @@ type Options struct {
 }
 
 // RootActionFunc 是内核 root-action 通道的调用面（ADR-0018）。
-type RootActionFunc func(actionID string, args []string) (stdout []byte, exitCode int, err error)
+//
+// content 只用于受控文件写（file_write / block_write）；exec 动作传空串。
+// 带正文的请求与 exec 请求走同一端点，由内核按动作声明分派。
+type RootActionFunc func(actionID string, args []string, content string) (stdout []byte, exitCode int, err error)
 
 // normalize 填充默认值。
 func (o Options) normalize() Options {

@@ -9,28 +9,15 @@ import (
 	"github.com/pengtang1024/kore/pkg/pluginapi"
 )
 
-// TestShapeBlockersNonEmpty 断言当前宿主协议层确实缺通道。
+// TestShapeBlockers 断言宿主协议层已提供全部通道。
 //
-// 这不是"为了让测试绿而写的断言"：它把**实测结论**固定下来。一旦内核补齐
-// hostnamectl / timedatectl / sysctl / mount / umount / swapon 形状或对应
-// file_write 类别，本测试会**失败**，提醒开发者「闸门该放行了、该去声明
-// root_actions 并 bump requires_kore」——这是有意设计的行为变更信号，
-// 不是脆弱的断言。
-func TestShapeBlockersNonEmpty(t *testing.T) {
+// 这是把**实测结论**固定下来：SDK 已具备 7 条受控命令、sysctl.conf.d 类别与
+// hosts/fstab 的 block_write 类别，因此 blockers 必须为空；一旦宿主回退或 SDK
+// 降级，本测试会失败并给出缺口，避免「声明了却执行不了」。
+func TestShapeBlockers(t *testing.T) {
 	blockers := ShapeBlockers()
-	if len(blockers) == 0 {
-		t.Fatal("宿主协议层已提供全部通道，本插件必须改为实现写执行路径并声明 root_actions；请更新 gate.go 与本测试")
-	}
-	// 每条 blocker 必须有结构化字段，不能是空壳。
-	for _, blocker := range blockers {
-		if blocker.Need == "" || blocker.Why == "" || blocker.NextStep == "" {
-			t.Fatalf("blocker 字段不完整：%+v", blocker)
-		}
-		switch blocker.Kind {
-		case "root_action_shape", "root_action_tail", "file_write_class", "file_write_model":
-		default:
-			t.Fatalf("未知 blocker.Kind=%q", blocker.Kind)
-		}
+	if len(blockers) != 0 {
+		t.Fatalf("宿主协议层已提供全部通道，blockers 应为空，实际：%+v", blockers)
 	}
 }
 
@@ -121,8 +108,8 @@ func TestCapabilitiesReportShape(t *testing.T) {
 			t.Fatalf("未知 effect=%q", method.Effect)
 		}
 	}
-	if len(report.Blockers) == 0 {
-		t.Fatal("blockers 不应为空")
+	if len(report.Blockers) != 0 {
+		t.Fatalf("宿主通道齐备时 blockers 必须为空：%+v", report.Blockers)
 	}
 }
 
@@ -146,28 +133,41 @@ func TestInfoJSONHonestDeclaration(t *testing.T) {
 	if info.ID != "sysconfig" {
 		t.Fatalf("id=%q", info.ID)
 	}
-	// 7 条 root_actions 必须精确对应已接线的 7 个受控命令（不多不少）。
+	// 10 条 root_actions：7 条受控命令 + 2 条 block_write + 1 条 sysctl file_write。
 	want := map[string]bool{
 		"hostnamectl": true, "timedatectl": true, "sysctl": true,
 		"swapon": true, "swapoff": true, "mount": true, "umount": true,
 	}
-	if len(info.RootActions) != len(want) {
-		t.Fatalf("root_actions=%d 条，期望 %d 条", len(info.RootActions), len(want))
+	fileActions := map[string]bool{
+		"hosts-block-write": true, "fstab-block-write": true, "sysctl-dropin-write": true,
+	}
+	if len(info.RootActions) != len(want)+len(fileActions) {
+		t.Fatalf("root_actions=%d 条，期望 %d 条", len(info.RootActions), len(want)+len(fileActions))
 	}
 	for _, action := range info.RootActions {
 		if len(action.Argv) == 0 {
-			t.Fatalf("root_action %s 没有 argv", action.ID)
+			if !fileActions[action.ID] {
+				t.Fatalf("文件写动作 %s 未在期望集合内", action.ID)
+			}
+			if action.FileBlockWrite == nil && action.FileWrite == nil {
+				t.Fatalf("文件写动作 %s 缺少 block_write/file_write 声明", action.ID)
+			}
+			if !action.WritesHost {
+				t.Fatalf("文件写动作 %s 必须 writes_host=true", action.ID)
+			}
+			delete(fileActions, action.ID)
+			continue
 		}
 		if !want[action.Argv[0]] {
 			t.Fatalf("root_action %s 的命令 %q 不在已接线命令集里", action.ID, action.Argv[0])
 		}
 		delete(want, action.Argv[0])
 	}
-	if len(want) != 0 {
-		t.Fatalf("以下命令缺少 root_action 声明：%v", want)
+	if len(want) != 0 || len(fileActions) != 0 {
+		t.Fatalf("缺少 root_action 声明：命令 %v / 文件写 %v", want, fileActions)
 	}
-	if info.RequiresRoot {
-		t.Fatal("插件自身不以 root 运行，不应声明 requires_root=true")
+	if !info.RequiresRoot {
+		t.Fatal("声明了 root_actions 必须 requires_root=true")
 	}
 	if info.DepthLevel != "production" {
 		t.Fatalf("写面已接线时深度等级应为 production，实际 %q", info.DepthLevel)
@@ -276,9 +276,16 @@ func TestFileClassNamesAlignedWithKernel(t *testing.T) {
 	}
 }
 
-// TestUnlandedFileTargetsHaveNoFakeClass 断言 hosts / fstab 走「待扩模型」而非虚构类别。
-func TestUnlandedFileTargetsHaveNoFakeClass(t *testing.T) {
-	for _, method := range []string{"sysconfig.hosts.set"} {
+// TestBlockWriteRequirementsUseRealClass 断言 hosts / fstab 使用真实的 block_write 类别，
+// 而不是虚构的 file_write 目录类名。
+func TestBlockWriteRequirementsUseRealClass(t *testing.T) {
+	want := map[string]string{
+		"sysconfig.hosts.set":   "hosts",
+		"sysconfig.swap.set":    "fstab",
+		"sysconfig.disk.mount":  "fstab",
+		"sysconfig.disk.umount": "fstab",
+	}
+	for method, class := range want {
 		found := false
 		for _, req := range writeRequirements {
 			if req.Method != method {
@@ -286,11 +293,13 @@ func TestUnlandedFileTargetsHaveNoFakeClass(t *testing.T) {
 			}
 			found = true
 			if req.FileClass != "" {
-				t.Fatalf("%s 不得声明 file_write 类别（内核无对应文件模型），实际 %q",
-					method, req.FileClass)
+				t.Fatalf("%s 应使用 block_write，不得声明 file_write 类别，实际 %q", method, req.FileClass)
 			}
-			if !strings.Contains(req.NextStep, "filewrite") {
-				t.Fatalf("%s 的下一步必须指向内核 filewrite 文件模型，实际 %q", method, req.NextStep)
+			if req.BlockClass != class {
+				t.Fatalf("%s 的 block_class=%q，期望 %q", method, req.BlockClass, class)
+			}
+			if _, ok := pluginapi.FileBlockClasses[class]; !ok {
+				t.Fatalf("SDK 缺少受控块类别 %q", class)
 			}
 		}
 		if !found {
@@ -302,7 +311,7 @@ func TestUnlandedFileTargetsHaveNoFakeClass(t *testing.T) {
 // TestDynamicValueMethodsUnblockedByTail 断言「需要用户传值」的方法已具备受控 Tail，
 // 并且本插件确实接线了执行路径（否则只能继续如实拒绝）。
 func TestDynamicValueMethodsUnblockedByTail(t *testing.T) {
-	rt := NewRuntime(Options{Root: "/", RootAction: func(string, []string) ([]byte, int, error) {
+	rt := NewRuntime(Options{Root: "/", RootAction: func(string, []string, string) ([]byte, int, error) {
 		return nil, 0, nil
 	}})
 	for _, method := range []string{
@@ -350,22 +359,23 @@ func commandHasTail(policy pluginapi.CommandPolicy) bool {
 	return false
 }
 
-// TestUnimplementedWritesStillBlocked 断言未接线的文件写入继续如实拒绝，
-// 不能因为 SDK 有了 sysctl.conf.d 类别就宣称可用。
-func TestUnimplementedWritesStillBlocked(t *testing.T) {
-	rt := NewRuntime(Options{Root: "/", RootAction: func(string, []string) ([]byte, int, error) {
-		return nil, 0, nil
-	}})
+// TestFileWritesRequireKernelChannel 断言文件写已接线，但缺少内核 root-action
+// 通道时仍必须如实拒绝（插件进程不得自行写宿主 /etc）。
+func TestFileWritesRequireKernelChannel(t *testing.T) {
+	rt := NewRuntime(Options{Root: "/", RootUser: boolPtr(false)})
 	for _, method := range []string{"sysconfig.hosts.set", "sysconfig.sysctl.persist"} {
+		if !writeImplemented[method] {
+			t.Fatalf("%s 应已接线文件写执行路径", method)
+		}
 		perr := rt.writeBlocked(method)
 		if perr == nil {
-			t.Fatalf("%s 尚未接线，必须继续拒绝", method)
+			t.Fatalf("%s 缺少内核通道时必须拒绝", method)
 		}
-		if perr.Code != pluginapi.E_UNSUPPORTED {
-			t.Fatalf("%s 错误码=%q 期望 E_UNSUPPORTED", method, perr.Code)
+		if perr.Code != pluginapi.E_NEED_ROOT {
+			t.Fatalf("%s 错误码=%q 期望 E_NEED_ROOT", method, perr.Code)
 		}
-		if !strings.Contains(perr.Message, "受控") {
-			t.Fatalf("%s 原因未说明文件写缺口：%q", method, perr.Message)
+		if !strings.Contains(perr.Message, "受控") && !strings.Contains(perr.Message, "root") {
+			t.Fatalf("%s 原因未说明通道缺口：%q", method, perr.Message)
 		}
 	}
 }
@@ -373,30 +383,14 @@ func TestUnimplementedWritesStillBlocked(t *testing.T) {
 // TestBlockerKindClassification 锁定四类缺口的归类，避免「真实类别缺口」被
 // 笼统说成「要扩文件模型」（会误导维护者去改错的层）。
 func TestBlockerKindClassification(t *testing.T) {
-	byNeed := map[string]string{}
+	// 当前 blockers 为空；仍锁定允许的归类，避免将来新增缺口时被笼统归类。
+	allowed := map[string]bool{
+		"root_action_shape": true, "root_action_tail": true,
+		"file_write_class": true, "block_write_class": true, "file_write_model": true,
+	}
 	for _, blocker := range ShapeBlockers() {
-		byNeed[blocker.Need] = blocker.Kind
-	}
-	// sysctl 系列：内核已落地的真实类别名，缺的是 SDK 尚未收录 → file_write_class。
-	for need, kind := range byNeed {
-		if strings.Contains(need, "sysctl.conf.d") && kind != "file_write_class" {
-			t.Fatalf("%q 应归类为 file_write_class，实际 %q", need, kind)
-		}
-	}
-	// hosts/fstab：连文件模型都没有（固定单文件），且不得虚构类名 → file_write_model。
-	for need, kind := range byNeed {
-		if strings.Contains(need, "filewrite") && kind != "file_write_model" {
-			t.Fatalf("%q 应归类为 file_write_model，实际 %q", need, kind)
-		}
-	}
-	// 需用户传值的命令：形状缺失或 Tail 缺失，都属于 root_action_*。
-	for need, kind := range byNeed {
-		for _, cmd := range []string{"hostnamectl", "timedatectl", "swapon", "mount", "umount"} {
-			if strings.Contains(need, cmd) {
-				if kind != "root_action_shape" && kind != "root_action_tail" {
-					t.Fatalf("%q 应归类为 root_action_*，实际 %q", need, kind)
-				}
-			}
+		if !allowed[blocker.Kind] {
+			t.Fatalf("%q 归类未知：%q", blocker.Need, blocker.Kind)
 		}
 	}
 }

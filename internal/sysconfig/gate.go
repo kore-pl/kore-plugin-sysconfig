@@ -22,8 +22,9 @@ import (
 //	sysctl / mount / umount / swapon / swapoff 七个形状都带受控 Tail，用户值
 //	（主机名 / 时区 / k=v / 设备 / 挂载点 / 交换文件路径）可以安全追加，
 //	由内核按形状逐位校验并在受保护单元/关键挂载点上拒绝。
-//	本插件已接线 6 类写动作的执行与回读；hosts.set 与 sysctl.persist 仍需要
-//	单文件受控块写入（ADR-0028/ADR-0073 §3.4），本版本未接线，继续 E_UNSUPPORTED。
+//	本插件已接线全部 8 个写方法：命令类动作经受控 Tail 执行并回读；hosts / fstab
+//	持久化经 block_write 单文件受控块写（ADR-0028 §12）；sysctl 持久化经
+//	sysctl.conf.d 类别写独立 drop-in。三者都要求内核注入 root-action 通道。
 //
 // 闸门是**运行时自检**而非硬编码布尔：协议层调用 SDK 的 ValidateRootAction /
 // RootCommandPolicies / FileWritePrefixClasses（与内核安装期校验同源），
@@ -45,6 +46,8 @@ type shapeRequirement struct {
 	FileClass string
 	// FileDir 是 file_write 类别要求的目录（target 必须逐字等于它）。
 	FileDir string
+	// BlockClass 非空时表示依赖一个 block_write 单文件受控块类别（hosts / fstab，ADR-0028 §12）。
+	BlockClass string
 	// Why 是缺它就不能写的原因。
 	Why string
 	// NextStep 是可执行的补齐路径（失败原因精确指向 ADR/代码位置）。
@@ -85,13 +88,11 @@ var writeRequirements = []shapeRequirement{
 		NextStep: tailGapNextStep,
 	},
 	{
-		Method: "sysconfig.hosts.set",
-		Why: "写 /etc/hosts 需受控的单文件写能力：写前备份 + 原子写 + 受控块合并 + 块级回滚" +
-			"（ADR-0028/ADR-0023）。现有 file_write 只做「目录 + 后缀 + 整文件替换」，无法表达固定单文件；" +
-			"按 ADR-0073 §3.4 本轮不落，禁止虚构类名",
-		NextStep: "需内核按 ADR-0073 §3.4/§6 复审条件 3 先扩 internal/core/filewrite 文件模型" +
-			"（单文件 / 受控块合并 + 块级回滚）并另出 ADR，再发布新 pluginapi 类别；" +
-			"在此之前本插件保持 E_UNSUPPORTED，且不虚构类名",
+		Method:     "sysconfig.hosts.set",
+		BlockClass: "hosts",
+		Why: "写 /etc/hosts 需要单文件受控块写（ADR-0028 §12）：只替换 `# kore:begin/end sysconfig`" +
+			"之间的内容，写前备份 + 原子写 + 运行时回滚；当前链接的 SDK 未提供 block_write 类别",
+		NextStep: "升级到包含 block_write 的 pluginapi（≥ v0.6.0）并让内核装配块写执行面",
 	},
 	{
 		Method:    "sysconfig.sysctl.set",
@@ -105,25 +106,28 @@ var writeRequirements = []shapeRequirement{
 		Method:     "sysconfig.swap.set",
 		Command:    "swapon",
 		SampleArgv: []string{"swapon", "/var/lib/kore/swapfile"},
-		Why: "启停 swap 需 root 执行 swapon/swapoff <path>（ADR-0018），且路径须由用户指定；" +
-			"当前链接的 pluginapi SDK 无该命令形状/无可用 Tail；持久化 fstab 需单文件受控写模型（ADR-0073 §3.4）",
-		NextStep: tailGapNextStep + "；fstab 持久化另需内核扩 filewrite 文件模型并另出 ADR",
+		BlockClass: "fstab",
+		Why: "启停 swap 需 root 执行 swapon/swapoff <path>（ADR-0018），持久化需 /etc/fstab 受控块写" +
+			"（ADR-0028 §12）；当前链接的 SDK 未同时提供命令形状与 block_write 类别",
+		NextStep: tailGapNextStep + "；fstab 持久化另需 block_write（pluginapi ≥ v0.6.0）",
 	},
 	{
 		Method:     "sysconfig.disk.mount",
 		Command:    "mount",
 		SampleArgv: []string{"mount", "/dev/sdb1", "/mnt"},
-		Why: "挂载需以 root 执行 mount <dev> <dir>（ADR-0018），设备和挂载点须由用户选择；" +
-			"当前链接的 pluginapi SDK 无该命令形状/无可用 Tail",
-		NextStep: tailGapNextStep,
+		BlockClass: "fstab",
+		Why: "挂载需以 root 执行 mount <dev> <dir>（ADR-0018），持久化需 /etc/fstab 受控块写" +
+			"（ADR-0028 §12）",
+		NextStep: tailGapNextStep + "；fstab 持久化另需 block_write（pluginapi ≥ v0.6.0）",
 	},
 	{
 		Method:     "sysconfig.disk.umount",
 		Command:    "umount",
 		SampleArgv: []string{"umount", "/mnt"},
-		Why: "卸载需以 root 执行 umount <dir>（ADR-0018），挂载点须由用户选择；" +
-			"当前链接的 pluginapi SDK 无该命令形状/无可用 Tail",
-		NextStep: tailGapNextStep,
+		BlockClass: "fstab",
+		Why: "卸载需以 root 执行 umount <dir>（ADR-0018），移除持久化记录需 /etc/fstab 受控块写" +
+			"（ADR-0028 §12）",
+		NextStep: tailGapNextStep + "；fstab 持久化另需 block_write（pluginapi ≥ v0.6.0）",
 	},
 	{
 		Method:    "sysconfig.sysctl.persist",
@@ -181,7 +185,12 @@ func requirementMissing(req shapeRequirement) bool {
 			return true
 		}
 	}
-	return len(req.SampleArgv) == 0 && req.FileClass == ""
+	if req.BlockClass != "" {
+		if _, ok := pluginapi.FileBlockClasses[req.BlockClass]; !ok {
+			return true
+		}
+	}
+	return len(req.SampleArgv) == 0 && req.FileClass == "" && req.BlockClass == ""
 }
 
 // commandShapeMissing 用 SDK 校验样例 argv 是否落在受控形状内。
@@ -227,6 +236,9 @@ func blockerKind(req shapeRequirement) string {
 		}
 		return "root_action_shape"
 	}
+	if req.BlockClass != "" {
+		return "block_write_class"
+	}
 	if req.FileClass != "" {
 		return "file_write_class"
 	}
@@ -246,11 +258,14 @@ func blockerNeed(req shapeRequirement) string {
 	if req.FileClass != "" {
 		parts = append(parts, "文件类别 "+req.FileClass)
 	}
+	if req.BlockClass != "" {
+		parts = append(parts, "受控块类别 "+req.BlockClass)
+	}
 	if len(parts) == 0 {
 		if len(req.SampleArgv) > 0 {
 			return "命令形状 " + req.Command + "（含受控 Tail）"
 		}
-		return "文件模型：待内核扩 filewrite（单文件/块合并 + 块级回滚）"
+		return "文件模型：待内核提供 block_write（单文件/块合并 + 块级回滚）"
 	}
 	return strings.Join(parts, " + ")
 }
@@ -258,15 +273,16 @@ func blockerNeed(req shapeRequirement) string {
 // writeImplemented 报告本插件是否为该方法接线了真实执行路径。
 //
 // 为什么与 Writable 分开：宿主协议层具备形状/类别 ≠ 插件已经实现了执行。
-// hosts.set 与 sysctl.persist 仍需要受控文件写客户端（fstab / sysctl.d），
-// 本版本未接线，必须继续如实拒绝，不能因为「SDK 里有类别」就宣称可用。
+// 当前 8 个写方法均已接线；新增方法必须先在这里登记，否则仍按「未实现」如实拒绝。
 var writeImplemented = map[string]bool{
-	"sysconfig.hostname.set": true,
-	"sysconfig.timezone.set": true,
-	"sysconfig.swap.set":     true,
-	"sysconfig.sysctl.set":   true,
-	"sysconfig.disk.mount":   true,
-	"sysconfig.disk.umount":  true,
+	"sysconfig.hostname.set":   true,
+	"sysconfig.timezone.set":   true,
+	"sysconfig.swap.set":       true,
+	"sysconfig.hosts.set":      true,
+	"sysconfig.sysctl.set":     true,
+	"sysconfig.sysctl.persist": true,
+	"sysconfig.disk.mount":     true,
+	"sysconfig.disk.umount":    true,
 }
 
 // writeBlocked 是写方法的统一闸门：协议层形状 + 本插件实现 + 提权通道三者齐备才放行。

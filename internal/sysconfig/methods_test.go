@@ -353,7 +353,7 @@ func TestCallCapabilities(t *testing.T) {
 	if result.PluginID != "sysconfig" || result.Version != "0.1.0" {
 		t.Fatalf("标识错误：%+v", result)
 	}
-	if len(result.Methods) == 0 || len(result.Blockers) == 0 {
+	if len(result.Methods) == 0 {
 		t.Fatalf("能力矩阵不完整：%+v", result)
 	}
 }

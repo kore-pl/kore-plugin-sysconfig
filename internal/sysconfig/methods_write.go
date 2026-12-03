@@ -197,7 +197,13 @@ func (r *Runtime) callSwapSet(params json.RawMessage) (json.RawMessage, *plugina
 		if !r.swapActive(swapPath) {
 			return nil, notApplied("swapon 返回成功但 " + swapPath + " 未出现在 /proc/swaps")
 		}
-		return r.receipt("sysconfig.swap.set", map[string]string{"action": action, "path": swapPath, "active": "true"}, output)
+		// 启用后写入 fstab 受控块，保证重启后仍生效。
+		persisted, perr := r.persistFstab(swapPath, "", swapPath+" none swap defaults 0 0", false)
+		if perr != nil {
+			return nil, perr
+		}
+		return r.receipt("sysconfig.swap.set",
+			map[string]string{"action": action, "path": swapPath, "active": "true", "persist": persisted}, output)
 	case "disable":
 		output, perr := r.execRoot("swapoff-disable", []string{swapPath})
 		if perr != nil {
@@ -206,7 +212,13 @@ func (r *Runtime) callSwapSet(params json.RawMessage) (json.RawMessage, *plugina
 		if r.swapActive(swapPath) {
 			return nil, notApplied("swapoff 返回成功但 " + swapPath + " 仍在 /proc/swaps")
 		}
-		return r.receipt("sysconfig.swap.set", map[string]string{"action": action, "path": swapPath, "active": "false"}, output)
+		// 停用后从 fstab 受控块移除对应记录，避免下次启动挂载失败。
+		persisted, perr := r.persistFstab(swapPath, "", "", true)
+		if perr != nil {
+			return nil, perr
+		}
+		return r.receipt("sysconfig.swap.set",
+			map[string]string{"action": action, "path": swapPath, "active": "false", "persist": persisted}, output)
 	default:
 		return nil, unsupported("swap " + action + " 需要 mkswap/fallocate 与 fstab 受控块写入，本版本只开放对已有 kore 交换文件的 enable / disable；请在宿主终端完成 " + action)
 	}
@@ -236,9 +248,11 @@ func (r *Runtime) callHostsSet(params json.RawMessage) (json.RawMessage, *plugin
 	if err := json.Unmarshal(entriesRaw, &entries); err != nil {
 		return nil, invalid("entries 需为条目数组，请按 [{ip,hostnames}] 格式提供: " + err.Error())
 	}
-	if len(entries) > 512 {
-		return nil, invalid("请分批提交：单次最多写入 512 条条目，当前提交 " + itoa(len(entries)) + " 条")
+	// 受控块上限 32 行（内核 hosts.lines.v1 协议常量）；超过必须分批。
+	if len(entries) > 32 {
+		return nil, invalid("受控块单次最多写入 32 条条目，当前提交 " + itoa(len(entries)) + " 条，请分批提交")
 	}
+	writeEntries := make([]hostsWriteEntry, 0, len(entries))
 	for index, entry := range entries {
 		position := "第 " + itoa(index+1) + " 条："
 		if net.ParseIP(strings.TrimSpace(entry.IP)) == nil {
@@ -254,15 +268,39 @@ func (r *Runtime) callHostsSet(params json.RawMessage) (json.RawMessage, *plugin
 			if reason := validateHostname(hostname); reason != "" {
 				return nil, invalid(position + reason)
 			}
+			// 内核 hosts.lines.v1 只接受 [A-Za-z0-9.-]；下划线是本插件只读解析的宽松项，
+			// 写面必须按内核策略收紧，否则会在内核侧被拒（E_INVALID 来自另一端，提示更差）。
+			if strings.Contains(hostname, "_") {
+				return nil, invalid(position + "受控块主机名只允许字母、数字、点和连字符：" + hostname)
+			}
 		}
 		if len(entry.Comment) > 256 {
 			return nil, invalid(position + "注释不能超过 256 个字符")
 		}
+		if strings.TrimSpace(entry.Comment) != "" {
+			return nil, invalid(position + "受控块不支持行内注释（注释由内核块标记管理），请清空 comment 后重试")
+		}
+		writeEntries = append(writeEntries, hostsWriteEntry{
+			IP: strings.TrimSpace(entry.IP), Hostnames: append([]string(nil), entry.Hostnames...),
+		})
 	}
 	if perr := r.writeBlocked("sysconfig.hosts.set"); perr != nil {
 		return nil, perr
 	}
-	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+	body := hostsBody(writeEntries)
+	if len(body) > 8*1024 {
+		return nil, invalid("受控块内容超过 8 KiB，请减少条目后重试")
+	}
+	output, perr := r.execRootFileWrite("hosts-block-write", nil, body)
+	if perr != nil {
+		return nil, perr
+	}
+	// 命令成功 ≠ 生效：必须回读 /etc/hosts，确认受控块与提交内容逐行一致。
+	if !blockMatches(r.readHostFile("etc/hosts"), r.opts.PluginID, body) {
+		return nil, notApplied("/etc/hosts 受控块回读与提交内容不一致")
+	}
+	return r.receipt("sysconfig.hosts.set",
+		map[string]string{"entries": itoa(len(writeEntries)), "path": "/etc/hosts"}, output)
 }
 
 // callSysctlSet 处理 sysctl.set（单参数，白名单内）。
@@ -344,7 +382,24 @@ func (r *Runtime) callSysctlPersist(params json.RawMessage) (json.RawMessage, *p
 	if perr := r.writeBlocked("sysconfig.sysctl.persist"); perr != nil {
 		return nil, perr
 	}
-	return nil, unsupported("写通道已就绪但本版本未实现执行路径，请升级插件")
+	// 每个参数一个独立 drop-in：删除/回滚只影响单个键，避免整文件重写放大风险。
+	files := make([]string, 0, len(items))
+	for _, item := range items {
+		name := "kore-" + r.opts.PluginID + "-" + item.Key + ".conf"
+		body := item.Key + " = " + item.Value + "\n"
+		if _, perr := r.execRootFileWrite("sysctl-dropin-write", []string{name}, body); perr != nil {
+			return nil, perr
+		}
+		relative := "etc/sysctl.d/" + name
+		got := r.readHostFile(relative)
+		if !strings.Contains(got, item.Key+" = "+item.Value) &&
+			!strings.Contains(got, item.Key+"="+item.Value) {
+			return nil, notApplied(relative + " 回读未找到 " + item.Key + "=" + item.Value)
+		}
+		files = append(files, relative)
+	}
+	return r.receipt("sysconfig.sysctl.persist",
+		map[string]string{"keys": itoa(len(items)), "files": itoa(len(files))}, "")
 }
 
 // callDiskMount 处理 disk.mount。
@@ -373,6 +428,30 @@ func (r *Runtime) callDiskMount(params json.RawMessage) (json.RawMessage, *plugi
 	if reason := validateMountPoint(mountPoint); reason != "" {
 		return nil, invalid(reason)
 	}
+	persist, perr := paramBool(fields, "persist")
+	if perr != nil {
+		return nil, perr
+	}
+	fstype, perr := paramString(fields, "fstype")
+	if perr != nil {
+		return nil, perr
+	}
+	options, perr := paramString(fields, "options")
+	if perr != nil {
+		return nil, perr
+	}
+	if persist {
+		// 持久化必须知道真实文件系统；不能猜（写错 fstype 会导致下次启动挂载失败）。
+		if !validFstabFS(fstype) || fstype == "swap" || fstype == "none" {
+			return nil, invalid("持久化挂载必须提供受支持的 fstype（ext4 / xfs / btrfs）：实际 " + fstype)
+		}
+		if options == "" {
+			options = "defaults"
+		}
+		if !validFstabOptions(options) {
+			return nil, invalid("挂载选项不在允许集内（defaults,noatime,nodiratime,ro,rw,nosuid,nodev,noexec,_netdev,nofail）：" + options)
+		}
+	}
 	if perr := r.writeBlocked("sysconfig.disk.mount"); perr != nil {
 		return nil, perr
 	}
@@ -383,8 +462,16 @@ func (r *Runtime) callDiskMount(params json.RawMessage) (json.RawMessage, *plugi
 	if !r.mountActive(mountPoint) {
 		return nil, notApplied("mount 返回成功但 " + mountPoint + " 未出现在 /proc/self/mountinfo")
 	}
+	persisted := "false"
+	if persist {
+		line := device + " " + mountPoint + " " + fstype + " " + options + " 0 2"
+		persisted, perr = r.persistFstab(device, mountPoint, line, false)
+		if perr != nil {
+			return nil, perr
+		}
+	}
 	return r.receipt("sysconfig.disk.mount",
-		map[string]string{"device": device, "mount_point": mountPoint, "mounted": "true"}, output)
+		map[string]string{"device": device, "mount_point": mountPoint, "mounted": "true", "persist": persisted}, output)
 }
 
 // callDiskUmount 处理 disk.umount。
@@ -417,6 +504,10 @@ func (r *Runtime) callDiskUmount(params json.RawMessage) (json.RawMessage, *plug
 	if reason := validateMountPoint(mountPoint); reason != "" {
 		return nil, invalid(reason)
 	}
+	persist, perr := paramBool(fields, "persist")
+	if perr != nil {
+		return nil, perr
+	}
 	if perr := r.writeBlocked("sysconfig.disk.umount"); perr != nil {
 		return nil, perr
 	}
@@ -427,8 +518,15 @@ func (r *Runtime) callDiskUmount(params json.RawMessage) (json.RawMessage, *plug
 	if r.mountActive(mountPoint) {
 		return nil, notApplied("umount 返回成功但 " + mountPoint + " 仍在 /proc/self/mountinfo")
 	}
+	persisted := "false"
+	if persist {
+		persisted, perr = r.persistFstab("", mountPoint, "", true)
+		if perr != nil {
+			return nil, perr
+		}
+	}
 	return r.receipt("sysconfig.disk.umount",
-		map[string]string{"mount_point": mountPoint, "mounted": "false"}, output)
+		map[string]string{"mount_point": mountPoint, "mounted": "false", "persist": persisted}, output)
 }
 
 // emptyParams 报告 params 是否为「完全空」（null / 缺省 / 空对象）。

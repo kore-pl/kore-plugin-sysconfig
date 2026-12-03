@@ -57,7 +57,7 @@ func (r *Runtime) execRoot(actionID string, args []string) (string, *pluginapi.E
 			Message: "当前进程非 root 且内核未注入 root-action 通道",
 		}
 	}
-	out, code, err := r.opts.RootAction(actionID, args)
+	out, code, err := r.opts.RootAction(actionID, args, "")
 	if err != nil {
 		return "", &pluginapi.Error{
 			Code:    pluginapi.E_NEED_ROOT,

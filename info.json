@@ -1,8 +1,8 @@
 {
   "id": "sysconfig",
   "name": "系统设置插件",
-  "description": "面板基础能力补位：主机名 / 时区 / Swap / hosts / 内核参数 / 磁盘挂载的集中管理。只读面（系统概览、主机身份、时区与 NTP、Swap 用量、hosts 条目、内核参数、挂载清单）全部真实可用；写面按 ADR-0018/ADR-0023 只能经内核受控通道执行——ADR-0073 已在内核工作树扩了 7 个命令形状与 sysctl.conf.d 类别，但该 SDK 未发布且形状无受控 Tail（用户值无处可放），故写方法仍如实返回 E_UNSUPPORTED 并精确指向 ADR-0073 补齐路径，不伪成功",
-  "version": "0.2.0",
+  "description": "面板基础能力补位：主机名 / 时区 / Swap / hosts / 内核参数 / 磁盘挂载的集中管理。只读面（系统概览、主机身份、时区与 NTP、Swap 用量、hosts 条目、内核参数、挂载清单）全部真实可用；写面按 ADR-0018/ADR-0023 只能经内核受控通道执行——命令类动作走 ADR-0073 的受控 Tail，hosts/fstab 持久化走 ADR-0028 §12 单文件受控块写，sysctl 持久化写 /etc/sysctl.d 独立 drop-in；每次写入后回读校验，命令成功但未生效即报 E_UPSTREAM，不伪成功",
+  "version": "0.3.0",
   "protocol": "kore.plugin.v1",
   "lifecycle": "lazy",
   "depth_level": "production",
@@ -42,7 +42,7 @@
     "ops"
   ],
   "size_bytes": 1470084,
-  "requires_root": false,
+  "requires_root": true,
   "root_actions": [
     {
       "id": "hostnamectl-set-hostname",
@@ -85,6 +85,39 @@
       "argv": ["umount"],
       "timeout_s": 30,
       "description": "卸载受控挂载点（挂载点由插件按 shapeMountPoint 追加）"
+    },
+    {
+      "id": "hosts-block-write",
+      "writes_host": true,
+      "target": "/etc/hosts",
+      "description": "写 /etc/hosts 的 sysconfig 受控块（只改 # kore:begin/end sysconfig 之间）",
+      "block_write": {
+        "path_class": "hosts",
+        "mode": "0644",
+        "content_policy": "hosts.lines.v1"
+      }
+    },
+    {
+      "id": "fstab-block-write",
+      "writes_host": true,
+      "target": "/etc/fstab",
+      "description": "写 /etc/fstab 的 sysconfig 受控块（只改 # kore:begin/end sysconfig 之间）",
+      "block_write": {
+        "path_class": "fstab",
+        "mode": "0644",
+        "content_policy": "fstab.lines.v1"
+      }
+    },
+    {
+      "id": "sysctl-dropin-write",
+      "writes_host": true,
+      "target": "/etc/sysctl.d/",
+      "description": "写 /etc/sysctl.d/kore-sysconfig-*.conf 持久化内核参数",
+      "file_write": {
+        "prefix_class": "sysctl.conf.d",
+        "mode": "0644",
+        "content_policy": "host.sysctl.v1"
+      }
     }
   ],
   "presets": [

@@ -52,6 +52,7 @@ func newRootActionClient() *rootActionClient {
 type rootActionRequest struct {
 	ActionID string   `json:"action_id"`
 	Args     []string `json:"args,omitempty"`
+	Content  string   `json:"content,omitempty"`
 }
 
 type rootActionResponse struct {
@@ -70,8 +71,10 @@ type rootActionError struct {
 }
 
 // Call 经内核执行一个声明过的 root 动作，返回 stdout 与退出码。
-func (c *rootActionClient) Call(actionID string, args []string) ([]byte, int, error) {
-	body, err := json.Marshal(rootActionRequest{ActionID: actionID, Args: args})
+//
+// content 为受控文件写的正文（file_write / block_write）；exec 动作传空串。
+func (c *rootActionClient) Call(actionID string, args []string, content string) ([]byte, int, error) {
+	body, err := json.Marshal(rootActionRequest{ActionID: actionID, Args: args, Content: content})
 	if err != nil {
 		return nil, -1, fmt.Errorf("序列化 root-action 请求失败：%w", err)
 	}
