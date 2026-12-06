@@ -1,6 +1,6 @@
 # System Settings Plugin (sysconfig)
 
-> Version 0.1.1 · depth level **basic** · `lifecycle: lazy` · `protocol: kore.plugin.v1`
+> Version 0.3.0 · depth level **production** · `lifecycle: lazy` · `protocol: kore.plugin.v1`
 
 ## What it does
 
@@ -12,9 +12,9 @@ kernel parameters and disk mounts — and states honestly which parts can be cha
 | Layer | Methods | Status |
 | --- | --- | --- |
 | Read-only | `overview` `hostname.get` `timezone.get` `swap.get` `hosts.get` `sysctl.get` `disk.list` `capabilities` | **Fully working** — reads `/proc` and `/etc`; no root, no external commands, no subprocesses |
-| Write | `hostname.set` `timezone.set` `swap.set` `hosts.set` `sysctl.set` `sysctl.persist` `disk.mount` `disk.umount` | **Input validation complete; execution blocked** — returns `E_UNSUPPORTED` with an actionable next step, **never fakes success** |
+| Write | `hostname.set` `timezone.set` `swap.set` `hosts.set` `sysctl.set` `sysctl.persist` `disk.mount` `disk.umount` | **Working since 0.2.0** — executes via root-action (or direct root) with controlled tails, then reads back `/proc/sys`, timezone, `/proc/swaps`, mountinfo; a mismatch returns `E_UPSTREAM` |
 
-## Why writes are blocked
+## How writes are authorized
 
 ADR-0018 forbids plugins from obtaining root. Root-needing actions must be declared as `root_actions`
 and proxied by the kernel under **controlled command shapes** (ADR-0022); host file writes must go
@@ -22,15 +22,18 @@ through **controlled file-write classes** (ADR-0028). Both tables live in `pkg/p
 be extended by a plugin.
 
 The commands this plugin needs (`hostnamectl`, `timedatectl`, `sysctl`, `mount`, `umount`, `swapon`)
-and the file classes (`/etc/hosts`, `/etc/sysctl.d/`, `/etc/fstab`) are **not in those tables** —
-verified empirically with `pluginapi.ValidateRootAction`, not inferred from docs.
+and the file classes (`/etc/hosts`, `/etc/sysctl.d/`, `/etc/fstab`) were added to those tables by
+**ADR-0073**: each write verb now has a "fixed head + controlled tail" shape so user values can be
+passed legitimately, while protected targets (all of `kernel.*`, critical mount points, swap files
+outside the plugin data root) are still rejected at the **shape layer**.
 
-Declaring them anyway would make the plugin **uninstallable** (kernel schema validation rejects it),
-so the plugin declares nothing and returns `E_UNSUPPORTED` instead. `sysconfig.capabilities` lists
-every missing piece, the file to fix, and how it activates.
+Since `pkg/pluginapi` v0.5.0 shipped those shapes, this plugin declares 10 `root_actions` and its
+`go.mod` requires `v0.6.0`. `sysconfig.capabilities` still decides **at runtime**: `writable=true`
+only when the shape exists, the plugin is wired, and root/root-action channel is available —
+otherwise it names the exact missing layer.
 
-The gate is a **runtime self-check**: once the kernel adds a shape or class, the corresponding method
-is released automatically — no logic change in this plugin.
+The gate remains a **runtime self-check**, so a host without systemd or without the root-action
+channel degrades honestly to `E_UNSUPPORTED` / `E_NEED_ROOT` instead of pretending.
 
 ## Security
 

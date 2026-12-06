@@ -1,6 +1,6 @@
 # 系统设置插件（sysconfig）详细说明
 
-> 版本 0.1.1 · 深度等级 **basic** · `lifecycle: lazy` · `protocol: kore.plugin.v1`
+> 版本 0.3.0 · 深度等级 **production** · `lifecycle: lazy` · `protocol: kore.plugin.v1`
 
 ## 1. 这个插件解决什么问题
 
@@ -27,35 +27,38 @@ hosts 有没有配对、内核参数调没调、盘挂在哪。这类配置此�
 **只读路径的三条设计约束**：不依赖 root、不调外部命令、不启动子进程。
 因此它在低权、无 systemd、容器里都能用——这也让它成为「面板装好就能看到机器状态」的第一屏数据源。
 
-### 2.2 写入：参数校验完整，执行受阻
+### 2.2 写入：0.2.0 起已真实可用
 
-8 个写方法的处理顺序固定为三步：
+写方法的处理顺序固定为四步：
 
 1. **参数校验**（`E_INVALID`）：所有输入在此定形。非法即拒，给可读原因（用户改参数就能修）。
-2. **通道闸门**（`E_UNSUPPORTED`）：宿主协议层没有受控通道时如实拒绝（升级内核才能修）。
-3. **执行**：通道就绪后在此调用内核 root-action / file_write。**当前不可达，因此不写占位实现。**
+2. **通道闸门**（`E_UNSUPPORTED` / `E_NEED_ROOT`）：宿主协议层或提权通道缺失时如实拒绝（升级内核或提权才能修）。
+3. **执行**：经内核 root-action 通道（低权）或 root 直跑执行受控 argv，用户值走受控 Tail。
+4. **回读校验**：执行后重读 `/proc/sys`、时区、`/proc/swaps`、`/proc/self/mountinfo`，
+   未生效返回 `E_UPSTREAM` —— 不把「命令退出 0」当作已生效。
 
 先校验后拒是有意的：参数错误与能力缺失是两类问题，混在一起会让用户对着改不动的错误反复重试。
 
-### 2.3 为什么写不了（硬约束，不是取舍）
+### 2.3 权限路径（0.2.0 已打通）
 
 `ADR-0018` 规定插件进程永不获得 root；需要 root 的动作只能声明成 `root_actions`，
 由内核按**受控命令形状**（`ADR-0022` 的 `RootCommandPolicies`）代理执行；
 写宿主文件只能经**受控文件类别**（`ADR-0028` 的 `FileWritePrefixClasses`）。
 
 两张表都在 `pkg/pluginapi/`，插件无法扩充。[ADR-0073](./DECISIONS/0073-host-admin-root-surface.md)
-在内核**工作树**里新增了 `hostnamectl` / `timedatectl` / `sysctl` / `mount` / `umount` /
-`swapon` / `swapoff` 七个形状与 `sysctl.conf.d` 类别，但存在两条硬事实（实测，不是读文档猜的）：
+在内核工作树里新增了 `hostnamectl` / `timedatectl` / `sysctl` / `mount` / `umount` /
+`swapon` / `swapoff` 七个形状与 `sysctl.conf.d` 类别。此前阻断本插件写面的两条事实均已解除：
 
-1. **SDK 未发布**：本插件 `go.mod` 钉 `pluginapi v0.4.0`，该版本不含上述任何命令/类别；
-   ADR-0073 的提交未打 tag、未 push（`pkg/pluginapi` 最新 tag 仍是 `v0.4.0`）。
-2. **形状无受控 Tail**：ADR-0073 的 7 个形状全部 `Tail=0`（`rootpolicy-ext2` §2 已锁定），
-   即声明 `argv` 后禁止任何追加参数；而内核执行路径是 `append(声明 argv, 请求 args...)`
-   后再过 `ValidateRootAppendedArgv`。主机名 / 时区 / 挂载点这些**用户值只能放在请求 args**，
-   于是只有「写死进 info.json 的 argv（伪实现）」或「执行期被内核拒绝」两条路。
+1. ~~**SDK 未发布**~~ → **已解除（0.2.0）**：`pkg/pluginapi` 发布 `v0.5.0`，含上述全部命令与类别；
+   本插件 `go.mod` 随之升到 `v0.6.0`，`requires_kore` 收紧为 `>=0.1.15 <0.2.0`。
+2. ~~**形状无受控 Tail**~~ → **已解除（ADR-0073 增补 2026-12-02）**：每个写动词新增
+   「固定头 + Tail 走 `shapeWritableServiceUnit` / 受控值形状」一组，用户值可以合法传入；
+   受保护目标（`kernel.*` 整族、系统关键挂载点、swap 目录外路径等）在**形状层**照样拒绝。
 
-因此本插件选择：**不声明、不假装、写方法返回 `E_UNSUPPORTED` + 精确补齐路径**。
-`sysconfig.capabilities` 会逐条列出缺什么、由谁在哪个文件补、补完怎么生效。
+因此本插件 0.2.0 起 7 类写能力真实执行并回读校验，`depth_level` 升 `production`，
+`info.json` 声明 10 条 `root_actions`（7 个命令 + 3 个受控块写）。
+`sysconfig.capabilities` 仍按**运行期真实判定**逐层给出原因：形状齐备 + 已接线 + root/通道
+三者都满足才报 `writable=true`。
 
 ### 2.4 hosts / fstab 为什么不落（类名口径）
 
