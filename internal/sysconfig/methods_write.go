@@ -250,7 +250,7 @@ func (r *Runtime) callHostsSet(params json.RawMessage) (json.RawMessage, *plugin
 	}
 	// 受控块上限 32 行（内核 hosts.lines.v1 协议常量）；超过必须分批。
 	if len(entries) > 32 {
-		return nil, invalid("受控块单次最多写入 32 条条目，当前提交 " + itoa(len(entries)) + " 条，请分批提交")
+		return nil, invalid("受控块单次最多写入 32 条条目，请分批提交：当前提交 " + itoa(len(entries)) + " 条")
 	}
 	writeEntries := make([]hostsWriteEntry, 0, len(entries))
 	for index, entry := range entries {
@@ -443,13 +443,13 @@ func (r *Runtime) callDiskMount(params json.RawMessage) (json.RawMessage, *plugi
 	if persist {
 		// 持久化必须知道真实文件系统；不能猜（写错 fstype 会导致下次启动挂载失败）。
 		if !validFstabFS(fstype) || fstype == "swap" || fstype == "none" {
-			return nil, invalid("持久化挂载必须提供受支持的 fstype（ext4 / xfs / btrfs）：实际 " + fstype)
+			return nil, invalid("持久化挂载必须提供受支持的 fstype，请在 ext4 / xfs / btrfs 中选择；实际传入：" + fstype)
 		}
 		if options == "" {
 			options = "defaults"
 		}
 		if !validFstabOptions(options) {
-			return nil, invalid("挂载选项不在允许集内（defaults,noatime,nodiratime,ro,rw,nosuid,nodev,noexec,_netdev,nofail）：" + options)
+			return nil, invalid("挂载选项不在允许集内，请只使用 defaults/atime 等受支持项（允许：defaults,noatime,nodiratime,ro,rw,nosuid,nodev,noexec,_netdev,nofail）；实际传入：" + options)
 		}
 	}
 	if perr := r.writeBlocked("sysconfig.disk.mount"); perr != nil {
