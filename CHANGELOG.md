@@ -5,6 +5,11 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.3.1 (2026-12-07)
+
+- fix(errors): 三条写校验文案补「怎么办」指引——受控块超限、fstype 不支持、挂载选项越界
+  的引导语前置，并保留实际传入值便于排查（G-33 A3）。
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
