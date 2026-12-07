@@ -2,7 +2,7 @@
   "id": "sysconfig",
   "name": "系统设置插件",
   "description": "面板基础能力补位：主机名 / 时区 / Swap / hosts / 内核参数 / 磁盘挂载的集中管理。只读面（系统概览、主机身份、时区与 NTP、Swap 用量、hosts 条目、内核参数、挂载清单）全部真实可用；写面按 ADR-0018/ADR-0023 只能经内核受控通道执行——命令类动作走 ADR-0073 的受控 Tail，hosts/fstab 持久化走 ADR-0028 §12 单文件受控块写，sysctl 持久化写 /etc/sysctl.d 独立 drop-in；每次写入后回读校验，命令成功但未生效即报 E_UPSTREAM，不伪成功",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "protocol": "kore.plugin.v1",
   "lifecycle": "lazy",
   "depth_level": "production",
@@ -41,7 +41,7 @@
   "scenario_tags": [
     "ops"
   ],
-  "size_bytes": 2903853,
+  "size_bytes": 2903741,
   "requires_root": true,
   "root_actions": [
     {
