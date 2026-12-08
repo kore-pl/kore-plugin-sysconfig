@@ -68,9 +68,7 @@ func decodeObject(raw json.RawMessage) (map[string]json.RawMessage, *pluginapi.E
 func (r *Runtime) callHostnameSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := r.writeBlocked("sysconfig.hostname.set"); perr != nil {
-			return nil, perr
-		}
+		return nil, r.zeroParamBlocked("sysconfig.hostname.set")
 	}
 	fields, perr := decodeObject(params)
 	if perr != nil {
@@ -101,9 +99,7 @@ func (r *Runtime) callHostnameSet(params json.RawMessage) (json.RawMessage, *plu
 func (r *Runtime) callTimezoneSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := r.writeBlocked("sysconfig.timezone.set"); perr != nil {
-			return nil, perr
-		}
+		return nil, r.zeroParamBlocked("sysconfig.timezone.set")
 	}
 	fields, perr := decodeObject(params)
 	if perr != nil {
@@ -133,9 +129,7 @@ func (r *Runtime) callTimezoneSet(params json.RawMessage) (json.RawMessage, *plu
 func (r *Runtime) callSwapSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := r.writeBlocked("sysconfig.swap.set"); perr != nil {
-			return nil, perr
-		}
+		return nil, r.zeroParamBlocked("sysconfig.swap.set")
 	}
 	fields, perr := decodeObject(params)
 	if perr != nil {
@@ -228,9 +222,7 @@ func (r *Runtime) callSwapSet(params json.RawMessage) (json.RawMessage, *plugina
 func (r *Runtime) callHostsSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := r.writeBlocked("sysconfig.hosts.set"); perr != nil {
-			return nil, perr
-		}
+		return nil, r.zeroParamBlocked("sysconfig.hosts.set")
 	}
 	fields, perr := decodeObject(params)
 	if perr != nil {
@@ -307,9 +299,7 @@ func (r *Runtime) callHostsSet(params json.RawMessage) (json.RawMessage, *plugin
 func (r *Runtime) callSysctlSet(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := r.writeBlocked("sysconfig.sysctl.set"); perr != nil {
-			return nil, perr
-		}
+		return nil, r.zeroParamBlocked("sysconfig.sysctl.set")
 	}
 	fields, perr := decodeObject(params)
 	if perr != nil {
@@ -343,9 +333,7 @@ func (r *Runtime) callSysctlSet(params json.RawMessage) (json.RawMessage, *plugi
 func (r *Runtime) callSysctlPersist(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := r.writeBlocked("sysconfig.sysctl.persist"); perr != nil {
-			return nil, perr
-		}
+		return nil, r.zeroParamBlocked("sysconfig.sysctl.persist")
 	}
 	fields, perr := decodeObject(params)
 	if perr != nil {
@@ -406,9 +394,7 @@ func (r *Runtime) callSysctlPersist(params json.RawMessage) (json.RawMessage, *p
 func (r *Runtime) callDiskMount(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := r.writeBlocked("sysconfig.disk.mount"); perr != nil {
-			return nil, perr
-		}
+		return nil, r.zeroParamBlocked("sysconfig.disk.mount")
 	}
 	fields, perr := decodeObject(params)
 	if perr != nil {
@@ -478,9 +464,7 @@ func (r *Runtime) callDiskMount(params json.RawMessage) (json.RawMessage, *plugi
 func (r *Runtime) callDiskUmount(params json.RawMessage) (json.RawMessage, *pluginapi.Error) {
 	// 零参数（小白直接点按钮）先判通道：让用户看到「为什么不可用」而非「参数不对」（G-33 A1）。
 	if emptyParams(params) {
-		if perr := r.writeBlocked("sysconfig.disk.umount"); perr != nil {
-			return nil, perr
-		}
+		return nil, r.zeroParamBlocked("sysconfig.disk.umount")
 	}
 	fields, perr := decodeObject(params)
 	if perr != nil {
@@ -527,6 +511,26 @@ func (r *Runtime) callDiskUmount(params json.RawMessage) (json.RawMessage, *plug
 	}
 	return r.receipt("sysconfig.disk.umount",
 		map[string]string{"mount_point": mountPoint, "mounted": "false", "persist": persisted}, output)
+}
+
+// zeroParamBlocked 是零参数写请求的统一答复，**与 uid 无关**（G-33 A1）。
+//
+// 为什么不能只依赖 writeBlocked：writeBlocked 的第三层闸门是
+// 「!isRoot && RootAction==nil」，而 kore 服务本身以 root 运行——root 下这层
+// 不拦，零参数就会落到 validate* 的「不能为空」而返回 E_INVALID，让用户点按钮
+// 只看到「参数错」，既不知道功能能不能用也不知道下一步做什么。
+//
+// 这里先把「没填参数」当成能力类答复：闸门若已判定不可用，沿用它的精确原因
+// （缺形状/未接线/缺 root）；闸门放行（root 且有通道）也回一条带下一步的
+// E_UNSUPPORTED，绝不降级成 E_INVALID。有参数的请求完全不走这里，仍保持
+// 真实的「参数校验 → 通道闸门 → 执行」顺序与权限校验。
+func (r *Runtime) zeroParamBlocked(method string) *pluginapi.Error {
+	if perr := r.writeBlocked(method); perr != nil {
+		return perr
+	}
+	return unsupported(method + " 当前不可用：请求未携带参数，无法确定要修改的对象。" +
+		"请先在页面填写必填项（如主机名、时区、条目列表）后重试；" +
+		"若填写后仍提示不可用，说明宿主受控写通道尚未接线，请升级 kore 内核与插件到支持版本")
 }
 
 // emptyParams 报告 params 是否为「完全空」（null / 缺省 / 空对象）。

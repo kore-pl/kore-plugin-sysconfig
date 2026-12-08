@@ -3,6 +3,7 @@ package main
 import (
 	"testing"
 
+	"github.com/pengtang1024/kore-plugin-sysconfig/internal/sysconfig"
 	"github.com/pengtang1024/kore/pkg/pluginapi"
 )
 
@@ -53,6 +54,39 @@ func TestReadMethodsZeroParamSucceed(t *testing.T) {
 		response, _ := dispatch(request, cfg, rt, testLogger())
 		if response.Error != nil {
 			t.Fatalf("%s 零参数应成功，实际 %s: %s", verb, response.Error.Code, response.Error.Message)
+		}
+	}
+}
+
+// TestWriteMethodsZeroParamRootIndependent 强制以 root 身份跑同一组零参数请求，
+// 证明 G-33 A1 的答复与 uid 无关：即便 root 下通道闸门放行，也不许落到 E_INVALID。
+// 这条测试让非 root 的 CI 也能守住 root 场景，不必每次都走提权通道。
+func TestWriteMethodsZeroParamRootIndependent(t *testing.T) {
+	cfg := config{id: "sysconfig", version: "0.1.0"}
+	tmp := t.TempDir()
+	isRoot := true
+	rt := sysconfig.NewRuntime(sysconfig.Options{
+		Root:     tmp + "/",
+		StateDir: tmp + "/data",
+		PluginID: "sysconfig",
+		Version:  "0.1.0",
+		RootUser: &isRoot,
+	})
+	writeVerbs := []string{
+		"hostname.set", "timezone.set", "swap.set", "hosts.set",
+		"sysctl.set", "sysctl.persist", "disk.mount", "disk.umount",
+	}
+	for _, verb := range writeVerbs {
+		request := &pluginapi.Request{Method: "sysconfig." + verb, ID: "req", ReqID: "r"}
+		response, _ := dispatch(request, cfg, rt, testLogger())
+		if response.Error == nil {
+			t.Fatalf("%s(root) 零参数不得返回成功", verb)
+		}
+		if response.Error.Code == pluginapi.E_INVALID {
+			t.Fatalf("%s(root) 零参数返回了 E_INVALID（必须 UID 无关地回能力类错误）", verb)
+		}
+		if response.Error.Message == "" {
+			t.Fatalf("%s(root) 零参数必须给出可读说明", verb)
 		}
 	}
 }
